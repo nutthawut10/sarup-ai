@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -183,6 +184,37 @@ def _format_mm_ss(seconds: float) -> str:
     return f"[{mins:02d}:{secs:02d}]"
 
 
+THAI_CORPORATE_PROMPT = (
+    "บันทึกการประชุมภาษาไทย สวัสดีครับทุกท่าน วันนี้เป็นการประชุมหารือเรื่องโครงการ "
+    "การดำเนินงาน พลังงาน เชื้อเพลิง งบประมาณ และสรุปผลการพิจารณา"
+)
+
+
+def _clean_segment_text(txt: str, prev_txt: str = "") -> str:
+    s = re.sub(r"\s+", " ", (txt or "")).strip()
+    if not s:
+        return ""
+    for _ in range(3):
+        s2 = re.sub(r"(.{2,25}?)\1{2,}", r"\1", s)
+        if s2 == s:
+            break
+        s = s2
+    words = s.split(" ")
+    dedup: list[str] = []
+    for w in words:
+        if not dedup or w != dedup[-1]:
+            dedup.append(w)
+    s = " ".join(dedup).strip()
+    if not s:
+        return ""
+    compact = s.replace(" ", "")
+    if len(compact) >= 18 and (len(set(compact)) / float(len(compact))) < 0.16:
+        return ""
+    if prev_txt and s == prev_txt:
+        return ""
+    return s
+
+
 def _convert_to_wav_16k_mono(input_path: str, output_path: str, job_id: str = "") -> None:
     cmd = [
         "ffmpeg",
@@ -190,6 +222,8 @@ def _convert_to_wav_16k_mono(input_path: str, output_path: str, job_id: str = ""
         "-i",
         input_path,
         "-vn",
+        "-af",
+        "highpass=f=80,lowpass=f=7600,loudnorm=I=-16:TP=-1.5:LRA=11",
         "-acodec",
         "pcm_s16le",
         "-ar",
@@ -255,19 +289,30 @@ def transcribe_audio_path(
         _convert_to_wav_16k_mono(in_path, wav_path, job_id=job_id)
 
         model = _get_whisper_model()
-        segments_iter, info = model.transcribe(
-            wav_path,
-            language=lang_arg,
-            beam_size=1,
-            vad_filter=True,
-        )
+        transcribe_kwargs: dict[str, Any] = {
+            "language": lang_arg,
+            "beam_size": 3,
+            "condition_on_previous_text": False,
+            "repetition_penalty": 1.2,
+            "no_repeat_ngram_size": 3,
+            "compression_ratio_threshold": 2.0,
+            "no_speech_threshold": 0.6,
+            "log_prob_threshold": -1.0,
+            "vad_filter": True,
+            "vad_parameters": {"min_silence_duration_ms": 600, "speech_pad_ms": 300, "threshold": 0.45},
+        }
+        if lang_arg in ("th", None):
+            transcribe_kwargs["initial_prompt"] = THAI_CORPORATE_PROMPT
+        segments_iter, info = model.transcribe(wav_path, **transcribe_kwargs)
 
         segments: list[dict[str, Any]] = []
         lines: list[str] = []
+        prev_clean = ""
         for seg in segments_iter:
-            text = (seg.text or "").strip()
+            text = _clean_segment_text(seg.text or "", prev_clean)
             if not text:
                 continue
+            prev_clean = text
             ts = _format_mm_ss(seg.start)
             segments.append(
                 {

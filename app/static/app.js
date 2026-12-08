@@ -738,7 +738,7 @@
     $('audio-status-line').textContent = 'กำลังเริ่มงานถอดเสียงเบื้องหลังด้วย Whisper...';
 
     try {
-      const lang = $('audio-transcribe-lang').value || 'auto';
+      const lang = $('audio-transcribe-lang').value || 'th';
       let res;
       if (state.reusedAudioUpload && !state.selectedAudioFile) {
         res = await api('/api/jobs/transcribe', {
@@ -928,7 +928,7 @@
       const transcript = ($('sum-audio-transcript').value || '').trim();
       if (state.reusedAudioUpload && !state.selectedAudioFile && !transcript) {
         loadingLabel = 'กำลังส่งไฟล์เสียงเดิมไปถอดเสียงและสรุปด้วย AI...';
-        const lang = $('audio-transcribe-lang').value || 'auto';
+        const lang = $('audio-transcribe-lang').value || 'th';
         requestOpts.body = {
           source_type: 'audio',
           upload_id: state.reusedAudioUpload.id,
@@ -949,7 +949,7 @@
         fd.append('detail_level', detailLevel);
         fd.append('tone', tone);
         fd.append('file', state.selectedAudioFile);
-        const lang = $('audio-transcribe-lang').value || 'auto';
+        const lang = $('audio-transcribe-lang').value || 'th';
         if (lang) fd.append('language', lang);
         if (templateId) fd.append('template_id', templateId);
         if (title) fd.append('title', title);

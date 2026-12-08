@@ -423,7 +423,109 @@ def build_summary_system_prompt(
     return "\n\n".join(sections)
 
 
-def _chunk_text(text: str, chunk_size: int = 7500, overlap: int = 300, max_chunks: int = 6) -> list[str]:
+def sanitize_thai_llm_output(html_str: str) -> str:
+    """Strip stray CJK ideographs that Qwen models occasionally leak into Thai prose and clean fences."""
+    s = (html_str or "").strip()
+    if not s:
+        return s
+    s = re.sub(r"^```(?:html|markdown|md)?\s*\n?", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\n?```\s*$", "", s)
+    # Remove stray CJK unified ideographs & CJK punctuation
+    s = re.sub(r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]+", "", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
+
+
+def _clean_line_loops(line: str) -> str:
+    s = re.sub(r"\s+", " ", (line or "")).strip()
+    if not s:
+        return ""
+    for _ in range(3):
+        s2 = re.sub(r"(.{2,25}?)\1{2,}", r"\1", s)
+        if s2 == s:
+            break
+        s = s2
+    words = s.split(" ")
+    dedup: list[str] = []
+    for w in words:
+        if not dedup or w != dedup[-1]:
+            dedup.append(w)
+    s = " ".join(dedup).strip()
+    compact = s.replace(" ", "")
+    if len(compact) >= 18 and (len(set(compact)) / float(len(compact))) < 0.16:
+        return ""
+    return s
+
+
+def clean_transcript_for_summary(text: str) -> str:
+    """Clean Whisper repetition loops and merge short [MM:SS] fragments into readable paragraphs."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    ts_re = re.compile(r"^\[(\d{1,3}):(\d{2})\]\s*(.*)$")
+
+    has_timestamps = sum(1 for ln in lines[:30] if ts_re.match(ln.strip())) >= 3
+    if not has_timestamps:
+        cleaned_lines: list[str] = []
+        prev = ""
+        for ln in lines:
+            c = _clean_line_loops(ln)
+            if not c or c == prev:
+                continue
+            prev = c
+            cleaned_lines.append(c)
+        return "\n".join(cleaned_lines).strip()
+
+    paragraphs: list[str] = []
+    buf: list[str] = []
+    buf_start_ts = ""
+    buf_start_sec = -1
+    prev_body = ""
+
+    def flush_buf() -> None:
+        nonlocal buf, buf_start_ts
+        if buf:
+            prefix = f"{buf_start_ts} " if buf_start_ts else ""
+            paragraphs.append(prefix + " ".join(buf))
+            buf = []
+            buf_start_ts = ""
+
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        m = ts_re.match(stripped)
+        if m:
+            mins, secs, body = int(m.group(1)), int(m.group(2)), m.group(3)
+            cur_sec = mins * 60 + secs
+            cur_ts = f"[{mins:02d}:{secs:02d}]"
+            cleaned_body = _clean_line_loops(body)
+            if not cleaned_body or cleaned_body == prev_body:
+                continue
+            prev_body = cleaned_body
+            if not buf:
+                buf_start_ts = cur_ts
+                buf_start_sec = cur_sec
+            elif len(buf) >= 5 or (buf_start_sec >= 0 and (cur_sec - buf_start_sec) >= 120):
+                flush_buf()
+                buf_start_ts = cur_ts
+                buf_start_sec = cur_sec
+            buf.append(cleaned_body)
+        else:
+            cleaned_body = _clean_line_loops(stripped)
+            if not cleaned_body or cleaned_body == prev_body:
+                continue
+            prev_body = cleaned_body
+            buf.append(cleaned_body)
+            if len(buf) >= 5:
+                flush_buf()
+
+    flush_buf()
+    return "\n\n".join(paragraphs).strip()
+
+
+def _chunk_text(text: str, chunk_size: int = 6000, overlap: int = 250, max_chunks: int = 16) -> list[str]:
     if len(text) <= chunk_size:
         return [text]
     chunks: list[str] = []
@@ -446,28 +548,46 @@ def _chunk_text(text: str, chunk_size: int = 7500, overlap: int = 300, max_chunk
     return chunks
 
 
+_STRICT_OUTPUT_GUARDRAIL = (
+    "ข้อห้ามเด็ดขาด:\n"
+    "- ห้ามเขียนคำขอโทษหรือข้อความเชิงเมตา เช่น 'ขออภัยในความสับสน', 'คลิปวิดีโอที่ให้มา', 'ข้อความต้นฉบับไม่ชัดเจน'\n"
+    "- ห้ามมีตัวอักษรภาษาจีน (CJK) ปะปนในภาษาไทยเด็ดขาด\n"
+    "- หากบางช่วงของต้นฉบับมีคำซ้ำหรือเสียงรบกวน ให้ข้ามช่วงนั้นไปและสรุปเฉพาะสาระสำคัญและข้อเท็จจริงที่มีอยู่จริง"
+)
+
+
 async def smart_summarize_text(
     text: str,
     system_prompt: str,
     model: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Summarize text directly, or use hierarchical chunk extraction when text > 9,000 chars."""
-    if len(text) <= 9000:
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"เนื้อหาต้นฉบับ:\n\n{text}"},
-        ]
-        return await call_ai_chat(messages, model=model, temperature=0.25, max_tokens=3072)
+    """Clean transcript noise first, then summarize directly or via Fact-Grounded Map-Reduce (up to 120k chars / 16 chunks)."""
+    cleaned = clean_transcript_for_summary(text)
+    if not cleaned:
+        cleaned = (text or "").strip()
 
-    chunks = _chunk_text(text, chunk_size=7500, overlap=300, max_chunks=6)
+    guarded_sys = f"{system_prompt}\n\n{_STRICT_OUTPUT_GUARDRAIL}"
+
+    if len(cleaned) <= 7000:
+        messages = [
+            {"role": "system", "content": guarded_sys},
+            {"role": "user", "content": f"เนื้อหาต้นฉบับ:\n\n{cleaned}"},
+        ]
+        res = await call_ai_chat(messages, model=model, temperature=0.15, max_tokens=3072)
+        res["content"] = sanitize_thai_llm_output(res["content"])
+        return res
+
+    chunks = _chunk_text(cleaned, chunk_size=6000, overlap=250, max_chunks=16)
     extracted_notes: list[str] = []
     total_latency = 0.0
     model_used = model or ""
 
     chunk_sys = (
-        "คุณคือผู้ช่วยสกัดข้อเท็จจริงจากเอกสารยาว จงสกัดประเด็นสำคัญ ข้อเท็จจริง ตัวเลข วันที่ "
-        "ชื่อบุคคล มติที่ประชุม และงานที่ต้องทำจากข้อความส่วนนี้เป็น bullet points ที่ครบถ้วนและตรงตามต้นฉบับ "
-        "ห้ามตัดรายละเอียดสำคัญและห้ามแต่งข้อมูลเพิ่ม"
+        "คุณคือผู้ช่วยสกัดข้อเท็จจริงจากบันทึกการประชุม/เอกสารยาว จงสกัดเฉพาะข้อเท็จจริงที่มีอยู่จริงในข้อความส่วนนี้ "
+        "ได้แก่ หัวข้อที่หารือ ตัวเลข วันที่ จำนวนเงิน ชื่อบุคคล/หน่วยงาน ปัญหา/ข้อจำกัด มติที่ประชุม และงานที่ต้องทำ (Action Items) "
+        "ตอบเป็นรายการ bullet ภาษาไทยที่กระชับ ชัดเจน ตรงตามต้นฉบับ\n"
+        "ข้อห้ามเด็ดขาด: ห้ามแต่งข้อมูลเพิ่ม ห้ามเขียนคำขอโทษ (เช่น 'ขออภัยในความสับสน') "
+        "ห้ามมีตัวอักษรภาษาจีน (CJK) หากช่วงใดเป็นเสียงรบกวนหรือคำซ้ำที่จับใจความไม่ได้ให้ข้ามไปทันที"
     )
     for idx, ch in enumerate(chunks, start=1):
         res = await call_ai_chat(
@@ -476,32 +596,34 @@ async def smart_summarize_text(
                 {"role": "user", "content": f"ส่วนที่ {idx}/{len(chunks)}:\n\n{ch}"},
             ],
             model=model,
-            temperature=0.2,
-            max_tokens=1536,
+            temperature=0.1,
+            max_tokens=1200,
         )
-        extracted_notes.append(f"### ส่วนที่ {idx}\n{res['content']}")
+        note_clean = sanitize_thai_llm_output(res["content"])
+        if note_clean:
+            extracted_notes.append(f"### ส่วนที่ {idx}\n{note_clean}")
         total_latency += float(res["latency_ms"])
         model_used = res["model_used"]
 
-    combined = "\n\n".join(extracted_notes)
+    combined = "\n\n".join(extracted_notes)[:24_000]
     final_res = await call_ai_chat(
         [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": guarded_sys},
             {
                 "role": "user",
                 "content": (
-                    "ข้อมูลที่สกัดจากเอกสารต้นฉบับทุกส่วน (จงเรียบเรียงเป็นเอกสารฉบับเดียวที่สมบูรณ์ "
-                    "ไม่ซ้ำซ้อน และครบทุกข้อเท็จจริง):\n\n" + combined
+                    "ข้อเท็จจริงที่สกัดจากเอกสารต้นฉบับทุกส่วน (จงเรียบเรียงเป็นเอกสารฉบับเดียวที่สมบูรณ์ "
+                    "เป็นธรรมชาติ ไม่ซ้ำซ้อน และยึดข้อเท็จจริงเหล่านี้เท่านั้น):\n\n" + combined
                 ),
             },
         ],
         model=model_used or model,
-        temperature=0.25,
+        temperature=0.15,
         max_tokens=3072,
     )
     total_latency += float(final_res["latency_ms"])
     return {
-        "content": final_res["content"],
+        "content": sanitize_thai_llm_output(final_res["content"]),
         "model_used": final_res["model_used"],
         "latency_ms": round(total_latency, 2),
     }

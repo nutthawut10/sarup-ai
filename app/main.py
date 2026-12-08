@@ -36,6 +36,7 @@ from app.ai_client import (
     is_poonphol_template,
     markdown_to_clean_html,
     refine_document_with_findings,
+    sanitize_thai_llm_output,
     smart_summarize_text,
     verify_summary_quality,
 )
@@ -861,7 +862,7 @@ async def api_summarize(
             tpl_html = tpl_row.get("content_html") or None
             tpl_name = tpl_row.get("name") or None
 
-    stored_source = extracted_text[:100_000]
+    stored_source = extracted_text[:120_000]
     input_preview = re.sub(r"\s+", " ", extracted_text).strip()[:300]
 
     cfg = get_effective_ai_config()
@@ -884,7 +885,7 @@ async def api_summarize(
 
     try:
         ai_res = await smart_summarize_text(
-            extracted_text[:45_000],
+            extracted_text[:120_000],
             system_prompt=system_prompt,
             model=model_override,
         )
@@ -913,7 +914,7 @@ async def api_summarize(
         log_system_event(user["id"], "ai.summarize.failed", 502, details=str(exc))
         raise HTTPException(status_code=502, detail=f"AI Gateway ไม่สามารถสรุปเนื้อหาได้: {exc}")
 
-    summary_html = markdown_to_clean_html(ai_res["content"])
+    summary_html = sanitize_thai_llm_output(markdown_to_clean_html(ai_res["content"]))
     doc_title = title_input or extract_title_from_html(summary_html, fallback=fallback_title)
     if use_poonphol:
         summary_html = ensure_poonphol_structure(
@@ -2710,7 +2711,7 @@ async def _run_bg_summarize_job(
             step_detail=f"ส่งให้ AI LLM ({model_label}) วิเคราะห์เนื้อหา {len(extracted_text):,} ตัวอักษร...",
         )
 
-        stored_source = extracted_text[:100_000]
+        stored_source = extracted_text[:120_000]
         input_preview = re.sub(r"\s+", " ", extracted_text).strip()[:300]
         date_th = now_thai_date_str()
         author_name = user.get("display_name") or user.get("username") or "ผู้จัดทำเอกสาร"
@@ -2730,7 +2731,7 @@ async def _run_bg_summarize_job(
         )
 
         ai_res = await smart_summarize_text(
-            extracted_text[:45_000],
+            extracted_text[:120_000],
             system_prompt=system_prompt,
             model=model_override,
         )
@@ -2745,7 +2746,7 @@ async def _run_bg_summarize_job(
             step_detail=f"จัดรูปแบบเอกสาร A4 และหัวกระดาษองค์กร ({ai_res['model_used']})...",
         )
 
-        summary_html = markdown_to_clean_html(ai_res["content"])
+        summary_html = sanitize_thai_llm_output(markdown_to_clean_html(ai_res["content"]))
         summary_html = summary_html.replace("{{date_th}}", date_th).replace("{{date}}", date_th).replace("{{author}}", author_name)
         doc_title = title_input or extract_title_from_html(summary_html, fallback_title)
         if use_poonphol:
