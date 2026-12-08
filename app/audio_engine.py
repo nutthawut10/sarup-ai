@@ -71,31 +71,73 @@ async def transcribe_via_ai_gateway(
     filename: str,
     language: Optional[str] = None,
     job_id: str = "",
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     cfg = get_effective_ai_config()
     base_url = cfg["base_url"].rstrip("/")
+    api_root = base_url[:-3] if base_url.endswith("/v1") else base_url
     api_key = cfg["api_key"]
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     lang_val = (language or "auto").strip().lower() or "auto"
+    jid = job_id or "sarup"
 
-    with open(in_path, "rb") as f_in:
-        files = {"file": (filename or Path(in_path).name, f_in, "application/octet-stream")}
-        data = {"language": lang_val, "job_id": job_id or "sarup"}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(560.0, connect=15.0), follow_redirects=True) as client:
-            resp = await client.post(
-                f"{base_url}/audio/transcriptions",
-                headers=headers,
-                files=files,
-                data=data,
-            )
-            if resp.status_code >= 400:
-                try:
-                    err_body = resp.json()
-                    msg = (err_body.get("error") or {}).get("message") or err_body.get("detail") or resp.text[:300]
-                except Exception:
-                    msg = resp.text[:300]
-                raise RuntimeError(f"AI Gateway Whisper HTTP {resp.status_code}: {msg}")
-            body = resp.json()
+    stop_poll = asyncio.Event()
+
+    async def _poll_remote_progress() -> None:
+        if not progress_cb:
+            return
+        while not stop_poll.is_set():
+            try:
+                await asyncio.wait_for(stop_poll.wait(), timeout=3.5)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as pc:
+                    r = await pc.get(f"{api_root}/api/whisper/jobs", params={"job_id": jid}, headers=headers)
+                    if r.status_code == 200:
+                        jobs = (r.json() or {}).get("jobs") or []
+                        if jobs:
+                            j = jobs[0]
+                            pct = int(j.get("progress_pct") or 0)
+                            phase = j.get("phase") or "กำลังถอดเสียงบน Colab GPU..."
+                            dur = float(j.get("duration_sec") or 0)
+                            proc_s = float(j.get("processed_sec") or 0)
+                            segs = int(j.get("segments_count") or 0)
+                            extra = ""
+                            if dur > 0:
+                                pm, ps = divmod(int(proc_s), 60)
+                                dm, ds = divmod(int(dur), 60)
+                                extra = f" ({pm:02d}:{ps:02d} / {dm:02d}:{ds:02d})"
+                            if segs > 0:
+                                extra += f" · {segs} ประโยค"
+                            progress_cb(f"[{pct}%] {phase}{extra}")
+            except Exception:
+                pass
+
+    poll_task = asyncio.create_task(_poll_remote_progress())
+    try:
+        with open(in_path, "rb") as f_in:
+            files = {"file": (filename or Path(in_path).name, f_in, "application/octet-stream")}
+            data = {"language": lang_val, "job_id": jid}
+            async with httpx.AsyncClient(timeout=httpx.Timeout(1560.0, connect=15.0), follow_redirects=True) as client:
+                resp = await client.post(
+                    f"{base_url}/audio/transcriptions",
+                    headers=headers,
+                    files=files,
+                    data=data,
+                )
+                if resp.status_code >= 400:
+                    try:
+                        err_body = resp.json()
+                        msg = (err_body.get("error") or {}).get("message") or err_body.get("detail") or resp.text[:300]
+                    except Exception:
+                        msg = resp.text[:300]
+                    raise RuntimeError(f"AI Gateway Whisper HTTP {resp.status_code}: {msg}")
+                body = resp.json()
+    finally:
+        stop_poll.set()
+        poll_task.cancel()
 
     if not isinstance(body, dict) or "transcript" not in body:
         raise RuntimeError("AI Gateway Whisper returned invalid payload")
@@ -293,7 +335,7 @@ async def transcribe_audio_path_async(
     try:
         if progress_cb:
             progress_cb("กำลังส่งไฟล์เสียงไปแปลงและถอดความบน Colab T4 GPU (ai.nutthawut.dev)...")
-        return await transcribe_via_ai_gateway(in_path, filename, language=language, job_id=job_id)
+        return await transcribe_via_ai_gateway(in_path, filename, language=language, job_id=job_id, progress_cb=progress_cb)
     except asyncio.CancelledError:
         raise
     except Exception as remote_exc:
