@@ -5,8 +5,9 @@ import io
 import json
 import re
 import time
+from collections import deque
 from html.parser import HTMLParser
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -330,11 +331,112 @@ async def check_ai_gateway_health() -> dict[str, Any]:
         }
 
 
+# ==================== Groq TPM-aware Token Budget Scheduler ====================
+# Groq on_demand tier: 8,000 tokens/minute PER MODEL and any single request whose input exceeds
+# the limit is rejected with HTTP 413. Thai text costs ~1 token per ~2 chars on gpt-oss tokenizers.
+GROQ_TPM_LIMIT = 8000
+GROQ_SAFE_INPUT_TOKENS = 6800
+_THAI_CHAR_RE = re.compile(r"[\u0E00-\u0E7F]")
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+
+
+def estimate_tokens(text: str) -> int:
+    s = text or ""
+    if not s:
+        return 0
+    thai = len(_THAI_CHAR_RE.findall(s))
+    other = len(s) - thai
+    return int(thai / 1.9 + other / 3.5) + 4
+
+
+def _messages_tokens(messages: list[dict[str, str]]) -> int:
+    return sum(estimate_tokens(str(m.get("content") or "")) + 6 for m in messages)
+
+
+class _GroqTokenBudget:
+    """Sliding 60s window token accounting per Groq model bucket (single-process, event-loop safe)."""
+
+    def __init__(self, limit: int = GROQ_TPM_LIMIT) -> None:
+        self.limit = limit
+        self.events: dict[str, deque[list[float]]] = {}
+        self.cooldown_until: dict[str, float] = {}
+
+    def _prune(self, model: str, now: float) -> deque[list[float]]:
+        dq = self.events.setdefault(model, deque())
+        while dq and now - dq[0][0] >= 60.0:
+            dq.popleft()
+        return dq
+
+    def _used(self, model: str, now: float) -> int:
+        return int(sum(e[1] for e in self._prune(model, now)))
+
+    def _wait_needed(self, model: str, need: int, now: float) -> float:
+        cd = max(0.0, self.cooldown_until.get(model, 0.0) - now)
+        dq = self._prune(model, now)
+        used = sum(e[1] for e in dq)
+        if used + need <= self.limit:
+            return cd
+        freed = 0.0
+        for ts, tok in dq:
+            freed += tok
+            if used - freed + need <= self.limit:
+                return max(cd, (ts + 60.0) - now + 0.3)
+        return max(cd, 60.0)
+
+    async def acquire(self, candidates: list[str], need: int, max_wait: float = 90.0) -> Optional[tuple[str, list[float]]]:
+        need = max(1, min(int(need), self.limit))
+        waited = 0.0
+        while True:
+            now = time.monotonic()
+            best_model = ""
+            best_wait = 1e9
+            for m in candidates:
+                w = self._wait_needed(m, need, now)
+                if w <= 0.0:
+                    entry = [now, float(need)]
+                    self._prune(m, now).append(entry)
+                    return m, entry
+                if w < best_wait:
+                    best_wait, best_model = w, m
+            if not best_model or waited + best_wait > max_wait:
+                return None
+            step = min(best_wait, 8.0)
+            await asyncio.sleep(step)
+            waited += step
+
+    def settle(self, entry: list[float], actual_tokens: int) -> None:
+        if actual_tokens and actual_tokens > 0:
+            entry[1] = float(actual_tokens)
+
+    def penalize(self, model: str, seconds: float) -> None:
+        self.cooldown_until[model] = max(self.cooldown_until.get(model, 0.0), time.monotonic() + max(1.0, seconds))
+
+
+_GROQ_BUDGET = _GroqTokenBudget()
+
+
+def _retry_after_seconds(resp: Optional[httpx.Response], default: float = 6.0) -> float:
+    if resp is None:
+        return default
+    ra = resp.headers.get("retry-after")
+    if ra:
+        try:
+            return float(ra)
+        except ValueError:
+            pass
+    m = re.search(r"try again in ([\d\.]+)\s*(ms|s)", resp.text or "", re.IGNORECASE)
+    if m:
+        val = float(m.group(1))
+        return val / 1000.0 if m.group(2).lower() == "ms" else val
+    return default
+
+
 async def call_ai_chat(
     messages: list[dict[str, str]],
     model: Optional[str] = None,
     temperature: float = 0.3,
     max_tokens: int = 2560,
+    reasoning_effort: Optional[str] = None,
 ) -> dict[str, Any]:
     cfg = get_effective_ai_config()
     base_url = cfg["base_url"]
@@ -342,15 +444,22 @@ async def call_ai_chat(
     target_model = (model or cfg["model"] or "qwen2.5:7b").strip()
     headers = _auth_headers(api_key)
 
-    async def _post_chat_to(endpoint_base: str, req_headers: dict[str, str], model_name: str) -> tuple[str, float]:
+    async def _post_chat_to(
+        endpoint_base: str,
+        req_headers: dict[str, str],
+        model_name: str,
+        extra: Optional[dict[str, Any]] = None,
+    ) -> tuple[str, float, int]:
         t0 = time.perf_counter()
-        payload = {
+        payload: dict[str, Any] = {
             "model": model_name,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
         }
+        if extra:
+            payload.update(extra)
         async with httpx.AsyncClient(timeout=240.0, follow_redirects=True) as client:
             resp = await client.post(
                 f"{endpoint_base}/chat/completions",
@@ -364,10 +473,12 @@ async def call_ai_chat(
         if not choices:
             raise RuntimeError("AI endpoint returned empty choices")
         msg = choices[0].get("message") or {}
-        content = (msg.get("content") or "").strip()
+        content = _THINK_BLOCK_RE.sub("", (msg.get("content") or "")).strip()
         if not content:
             raise RuntimeError("AI endpoint returned empty content")
-        return content, latency_ms
+        usage = body.get("usage") or {}
+        total_tokens = int(usage.get("total_tokens") or 0)
+        return content, latency_ms, total_tokens
 
     # Direct Groq Cloud routing when ai_provider == "groq" and groq_api_key is configured
     if cfg.get("ai_provider") == "groq" and cfg.get("groq_api_key"):
@@ -379,42 +490,60 @@ async def call_ai_chat(
             if groq_model.lower().startswith("groq/"):
                 groq_model = groq_model[5:].strip()
         groq_headers = _auth_headers(cfg["groq_api_key"])
-        # Try primary Groq model, then alternate Groq model buckets on 429/404/5xx before falling back to Colab GPU
         groq_candidates = [groq_model]
-        for alt in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+        for alt in ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"):
             if alt not in groq_candidates:
                 groq_candidates.append(alt)
-        for gm in groq_candidates:
-            try:
-                content, latency_ms = await _post_chat_to(GROQ_API_BASE, groq_headers, gm)
-                return {
-                    "content": content,
-                    "model_used": f"groq/{gm}",
-                    "latency_ms": latency_ms,
-                }
-            except httpx.HTTPStatusError as h_exc:
-                code = h_exc.response.status_code if h_exc.response is not None else 0
-                if code == 401:
+
+        input_tokens = _messages_tokens(messages)
+        if input_tokens <= GROQ_SAFE_INPUT_TOKENS:
+            # Reserve input + a realistic slice of the output so concurrent calls never burst past 8K TPM
+            need = input_tokens + min(max_tokens, 1800)
+            dead: set[str] = set()
+            for _ in range(8):
+                alive = [c for c in groq_candidates if c not in dead]
+                if not alive:
                     break
-                if code == 429:
-                    await asyncio.sleep(1.5)
+                pick = await _GROQ_BUDGET.acquire(alive, need, max_wait=95.0)
+                if not pick:
+                    break
+                gm, entry = pick
+                extra: dict[str, Any] = {}
+                if gm.startswith("openai/gpt-oss"):
+                    extra["reasoning_effort"] = reasoning_effort or "medium"
+                try:
+                    content, latency_ms, used_tok = await _post_chat_to(GROQ_API_BASE, groq_headers, gm, extra)
+                    _GROQ_BUDGET.settle(entry, used_tok)
+                    return {
+                        "content": content,
+                        "model_used": f"groq/{gm}",
+                        "latency_ms": latency_ms,
+                    }
+                except httpx.HTTPStatusError as h_exc:
+                    code = h_exc.response.status_code if h_exc.response is not None else 0
+                    if code == 401:
+                        break
+                    if code == 429:
+                        _GROQ_BUDGET.penalize(gm, _retry_after_seconds(h_exc.response))
+                        continue
+                    if code == 413:
+                        break
+                    dead.add(gm)
                     continue
-                if code in (400, 404, 500, 502, 503, 504):
+                except Exception:
+                    dead.add(gm)
                     continue
-                break
-            except Exception:
-                continue
-        # Automatically fall back to ai.nutthawut.dev (Colab GPU qwen2.5:7b) if all Groq buckets hit 429/error!
+        # Automatically fall back to ai.nutthawut.dev (Colab GPU qwen2.5:7b) if all Groq buckets are unavailable
         if target_model.lower().startswith(("openai/", "qwen/", "llama-3.", "groq/")):
             target_model = cfg.get("gateway_model") or "qwen2.5:7b"
 
-    async def _post_chat(model_name: str) -> tuple[str, float]:
+    async def _post_chat(model_name: str) -> tuple[str, float, int]:
         return await _post_chat_to(base_url, headers, model_name)
 
     last_err: Optional[Exception] = None
     for attempt in range(2):
         try:
-            content, latency_ms = await _post_chat(target_model)
+            content, latency_ms, _ = await _post_chat(target_model)
             return {
                 "content": content,
                 "model_used": target_model,
@@ -430,7 +559,7 @@ async def call_ai_chat(
         fallback_candidates = [m for m in available if m != target_model]
         if fallback_candidates:
             fb_model = fallback_candidates[0]
-            content, latency_ms = await _post_chat(fb_model)
+            content, latency_ms, _ = await _post_chat(fb_model)
             return {
                 "content": content,
                 "model_used": fb_model,
@@ -575,6 +704,31 @@ def render_embedded_charts_to_svg(html_str: str) -> str:
         return ""
 
     return pattern.sub(_repl, html_str)
+
+
+def append_web_reference_box(html_str: str, web_sources: Optional[list[dict[str, str]]]) -> str:
+    """Guarantee a verified reference box when web enrichment ran but the LLM omitted it."""
+    if not web_sources or "corp-web-ref" in (html_str or ""):
+        return html_str
+    items: list[str] = []
+    for s in web_sources:
+        title = html_lib.escape(str(s.get("title") or "").strip())
+        src = html_lib.escape(str(s.get("source") or "").strip())
+        url = str(s.get("url") or "").strip()
+        if not title:
+            continue
+        if url.startswith("http"):
+            safe_url = html_lib.escape(url, quote=True)
+            items.append(f'<li><strong>{title}</strong> — {src} (<a href="{safe_url}" target="_blank" rel="noopener">{safe_url}</a>)</li>')
+        else:
+            items.append(f"<li><strong>{title}</strong> — {src}</li>")
+    if not items:
+        return html_str
+    box = (
+        '<div class="corp-web-ref"><strong>ข้อมูลอ้างอิงเพิ่มเติมจากแหล่งภายนอก (Verified Reference)</strong>'
+        f"<ul>{''.join(items)}</ul></div>"
+    )
+    return f"{html_str}\n{box}"
 
 
 async def fetch_verified_web_enrichment(
@@ -987,77 +1141,266 @@ _STRICT_OUTPUT_GUARDRAIL = (
 )
 
 
+_SECTION_WRITER_SYS = (
+    "คุณคือเลขานุการบริหารอาวุโสที่เขียนรายงานการประชุมภาษาไทยระดับมืออาชีพ "
+    "จงเรียบเรียงข้อเท็จจริงที่ให้มา (เป็นเพียงช่วงหนึ่งของการประชุมทั้งหมด) เป็นเนื้อหารายงาน HTML ที่ละเอียด ครบถ้วน อ่านลื่นไหลเหมือนคนเขียน\n"
+    "ข้อกำหนด:\n"
+    "1. แบ่งเป็นหัวข้อ <h2> ตามประเด็น/วาระที่พูดคุยจริง (ไม่ต้องใส่เลขลำดับ ระบบจะใส่ให้) หัวข้อย่อยใช้ <h3>\n"
+    "2. เขียนย่อหน้าอธิบายบริบท เหตุผล ความเห็นของแต่ละฝ่าย สลับกับ <ul><li> ที่มีคำนำตัวหนา เช่น <strong>ประเด็นปัญหา:</strong> <strong>ข้อสรุป:</strong>\n"
+    "3. เน้นอย่างมีระดับเหมือนคนสรุปจริง: <strong>ตัวหนา</strong>=คำหลัก/ชื่อผู้รับผิดชอบ, <u>ขีดเส้นใต้</u>=มติ/กำหนดเวลา, "
+    "<mark>ไฮไลต์</mark>=ตัวเลข/ข้อสรุปชี้ขาด (1–3 จุดต่อหัวข้อ) คั่นหัวข้อใหญ่ด้วย <hr>\n"
+    "4. หากมีตัวเลขเปรียบเทียบหลายรายการ ใช้ <table class=\"corp-table\"><thead>..</thead><tbody>..</tbody></table>\n"
+    "5. ห้ามเดา ห้ามแต่งเติม ส่วนที่ไม่แน่ใจไม่ต้องใส่ ห้ามเขียนบทสรุปผู้บริหาร/หัวกระดาษ/ลายเซ็น (ระบบทำให้) ห้ามอีโมจิ ห้ามภาษาจีน ห้าม ```\n"
+    "6. หลังจบ HTML ให้พิมพ์บรรทัด ===DIGEST=== แล้วตามด้วยข้อเท็จจริงสำคัญที่สุดของช่วงนี้ (ตัวเลข มติ ผู้รับผิดชอบ กำหนดเวลา) เป็น bullet ข้อความธรรมดาไม่เกิน 10 ข้อ"
+)
+
+_FRONT_MATTER_INSTRUCTION = (
+    "ข้อกำหนดพิเศษสำหรับการเรียกครั้งนี้ (รายงานยาวหลายหน้า — รายละเอียดรายวาระถูกเขียนแยกไว้แล้ว):\n"
+    "เขียนเฉพาะ 2 ส่วนนี้เท่านั้น คั่นด้วยบรรทัด ===BOTTOM===\n"
+    "ส่วนบน: <h1>ชื่อเรื่องที่สะท้อนเนื้อหาจริง</h1> + กล่อง corp-exec-box (Executive Highlights 4–6 ข้อ) + corp-kpi-row (ถ้ามีตัวเลขเด่น) + corp-chart (ถ้ามีตัวเลขเปรียบเทียบ)\n"
+    "ส่วนล่าง: <h2>มติและแผนงานที่ต้องดำเนินการ (Action Items)</h2> ตาราง corp-table รวมทุกงาน (ลำดับ | งาน | ผู้รับผิดชอบ | กำหนดเวลา) "
+    "และ <h2>ข้อสรุปและขั้นตอนถัดไป</h2> 1–2 ย่อหน้า\n"
+    "ห้ามเขียนรายละเอียดรายวาระซ้ำ ใช้เฉพาะข้อเท็จจริงที่ให้มา ห้ามเดา"
+)
+
+
+def _normalize_report_headings(content: str) -> str:
+    """Ensure HTML output and a consistent h2 section hierarchy (models sometimes emit markdown or only h3)."""
+    html_out = markdown_to_clean_html(content or "")
+    if not re.search(r"<h2\b", html_out, re.IGNORECASE) and len(re.findall(r"<h3\b", html_out, re.IGNORECASE)) >= 2:
+        html_out = re.sub(r"<(/?)h3\b", r"<\1h2", html_out, flags=re.IGNORECASE)
+        html_out = re.sub(r"<(/?)h4\b", r"<\1h3", html_out, flags=re.IGNORECASE)
+    return html_out
+
+
+def _renumber_h2_sections(html_str: str) -> str:
+    counter = 0
+
+    def _repl(m: "re.Match[str]") -> str:
+        nonlocal counter
+        counter += 1
+        inner = re.sub(r"^\s*(?:\d+(?:\.\d+)*[\.\)]?|[๑-๙๐]+\.)\s*", "", m.group(2))
+        return f"{m.group(1)}{counter}. {inner}</h2>"
+
+    return re.sub(r"(<h2\b[^>]*>)([\s\S]*?)</h2>", _repl, html_str, flags=re.IGNORECASE)
+
+
+def _group_by_token_budget(items: list[str], budget_tokens: int) -> list[list[str]]:
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    cur_tok = 0
+    for it in items:
+        t = estimate_tokens(it)
+        if cur and cur_tok + t > budget_tokens:
+            groups.append(cur)
+            cur, cur_tok = [], 0
+        cur.append(it)
+        cur_tok += t
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _fit_to_token_budget(text: str, budget_tokens: int) -> str:
+    if estimate_tokens(text) <= budget_tokens:
+        return text
+    ratio = budget_tokens / float(max(1, estimate_tokens(text)))
+    return text[: max(500, int(len(text) * ratio * 0.97))]
+
+
 async def smart_summarize_text(
     text: str,
     system_prompt: str,
     model: Optional[str] = None,
+    progress_cb: Optional[Callable[[str, float], None]] = None,
 ) -> dict[str, Any]:
-    """Clean transcript noise first, then summarize directly or via Fact-Grounded Map-Reduce (up to 120k chars / 16 chunks)."""
+    """Token-budgeted summarizer tuned for Groq 8K TPM buckets.
+
+    - Short input  -> single high-quality pass.
+    - Long input   -> parallel fact-extraction Map over the WHOLE transcript (no truncation),
+                      then single Reduce if notes fit, otherwise Sectional Reduce
+                      (detailed per-part sections + front matter) for true multi-page reports.
+    """
+
+    def _progress(msg: str, frac: float) -> None:
+        if progress_cb:
+            try:
+                progress_cb(msg, max(0.0, min(1.0, frac)))
+            except Exception:
+                pass
+
     cleaned = clean_transcript_for_summary(text)
     if not cleaned:
         cleaned = (text or "").strip()
 
     guarded_sys = f"{system_prompt}\n\n{_STRICT_OUTPUT_GUARDRAIL}"
+    sys_tokens = estimate_tokens(guarded_sys)
+    direct_budget = max(1200, GROQ_SAFE_INPUT_TOKENS - sys_tokens - 120)
 
-    if len(cleaned) <= 7000:
+    if estimate_tokens(cleaned) <= direct_budget:
+        _progress("AI กำลังเรียบเรียงรายงานฉบับสมบูรณ์ (Single-Pass)...", 0.2)
         messages = [
             {"role": "system", "content": guarded_sys},
             {"role": "user", "content": f"เนื้อหาต้นฉบับ:\n\n{cleaned}"},
         ]
         res = await call_ai_chat(messages, model=model, temperature=0.15, max_tokens=8192)
-        res["content"] = sanitize_thai_llm_output(res["content"])
+        res["content"] = _normalize_report_headings(sanitize_thai_llm_output(res["content"]))
         return res
 
-    chunks = _chunk_text(cleaned, chunk_size=10000, overlap=300, max_chunks=12)
-    extracted_notes: list[str] = []
+    # ---- MAP: parallel fact extraction across the full transcript (~3.3K tokens per chunk) ----
+    chunks = _chunk_text(cleaned, chunk_size=6500, overlap=250, max_chunks=80)
     total_latency = 0.0
     model_used = model or ""
 
     chunk_sys = (
-        "คุณคือผู้ช่วยสกัดข้อเท็จจริงจากบันทึกการประชุม/เอกสารยาว จงสกัดเฉพาะข้อเท็จจริงที่มีอยู่จริงและชัดเจนในข้อความส่วนนี้เท่านั้น "
-        "ได้แก่ หัวข้อที่หารือ ตัวเลข วันที่ จำนวนเงิน ชื่อบุคคล/หน่วยงาน ปัญหา/ข้อจำกัด มติที่ประชุม และงานที่ต้องทำ (Action Items) "
-        "ตอบเป็นรายการ bullet ภาษาไทยที่ชัดเจน ตรงตามต้นฉบับ\n"
+        "คุณคือผู้ช่วยสกัดข้อเท็จจริงจากบันทึกการประชุม/เอกสารยาว (อาจมาจากการถอดเสียงที่มีคำผิดบ้าง) จงสกัดเฉพาะข้อเท็จจริงที่มีอยู่จริงและชัดเจนในข้อความส่วนนี้เท่านั้น "
+        "ได้แก่ หัวข้อที่หารือ เหตุผล/ความเห็นของแต่ละฝ่าย ตัวเลข วันที่ จำนวนเงิน ชื่อบุคคล/หน่วยงาน ปัญหา/ข้อจำกัด มติที่ประชุม และงานที่ต้องทำ (Action Items) "
+        "ตอบเป็นรายการ bullet ภาษาไทยที่ชัดเจน ตรงตามต้นฉบับ (แก้คำที่ถอดเสียงผิดชัดเจนให้ถูกตามบริบทได้ เช่น ศัพท์เทคนิคที่สะกดผิด)\n"
         "ข้อห้ามเด็ดขาด: ห้ามเดา ห้ามแต่งข้อมูลเพิ่ม **ส่วนใดที่ฟังไม่ชัด คลุมเครือ หรือไม่แน่ใจให้ข้ามไปเลย ไม่ต้องใส่มา** "
         "ห้ามเขียนคำขอโทษ (เช่น 'ขออภัยในความสับสน') ห้ามมีตัวอักษรภาษาจีน (CJK)"
     )
-    for idx, ch in enumerate(chunks, start=1):
-        if idx > 1:
-            await asyncio.sleep(1.5)
-        res = await call_ai_chat(
-            [
-                {"role": "system", "content": chunk_sys},
-                {"role": "user", "content": f"ส่วนที่ {idx}/{len(chunks)}:\n\n{ch}"},
-            ],
-            model=model,
-            temperature=0.1,
-            max_tokens=1800,
-        )
-        note_clean = sanitize_thai_llm_output(res["content"])
-        if note_clean:
-            extracted_notes.append(f"### ส่วนที่ {idx}\n{note_clean}")
-        total_latency += float(res["latency_ms"])
-        model_used = res["model_used"]
+    notes: list[str] = [""] * len(chunks)
+    map_sem = asyncio.Semaphore(3)
+    done_count = 0
+    n_chunks = len(chunks)
+    _progress(f"แบ่งเนื้อหา {n_chunks} ช่วง — กำลังสกัดข้อเท็จจริงแบบขนาน (Parallel Map)...", 0.03)
 
-    combined = "\n\n".join(extracted_notes)[:48_000]
-    final_res = await call_ai_chat(
-        [
-            {"role": "system", "content": guarded_sys},
-            {
-                "role": "user",
-                "content": (
-                    "ข้อเท็จจริงที่สกัดจากเอกสารต้นฉบับทุกส่วน (จงเรียบเรียงเป็นรายงานฉบับสมบูรณ์แบบหลายหน้า A4 ได้ตามความเหมาะสม "
-                    "เก็บรายละเอียดครบถ้วนทุกประเด็น เป็นธรรมชาติ ไม่ซ้ำซ้อน และยึดข้อเท็จจริงเหล่านี้เท่านั้น):\n\n" + combined
-                ),
-            },
-        ],
-        model=model_used or model,
-        temperature=0.15,
-        max_tokens=8192,
+    async def _map_one(i: int, ch: str) -> None:
+        nonlocal done_count, total_latency, model_used
+        async with map_sem:
+            try:
+                res = await call_ai_chat(
+                    [
+                        {"role": "system", "content": chunk_sys},
+                        {"role": "user", "content": f"ช่วงที่ {i + 1}/{n_chunks}:\n\n{ch}"},
+                    ],
+                    model=model,
+                    temperature=0.1,
+                    max_tokens=1500,
+                    reasoning_effort="low",
+                )
+                notes[i] = sanitize_thai_llm_output(res["content"])
+                total_latency += float(res["latency_ms"])
+                if not model_used or str(res["model_used"]).startswith("groq/openai/gpt-oss-120b"):
+                    model_used = res["model_used"]
+            except Exception:
+                notes[i] = ""
+        done_count += 1
+        _progress(f"สกัดข้อเท็จจริงแล้ว {done_count}/{n_chunks} ช่วง", 0.05 + 0.55 * (done_count / float(n_chunks)))
+
+    await asyncio.gather(*(_map_one(i, ch) for i, ch in enumerate(chunks)))
+    note_blocks = [f"### ช่วงที่ {i + 1}\n{n}" for i, n in enumerate(notes) if n]
+    if not note_blocks:
+        raise RuntimeError("สกัดข้อเท็จจริงจากเนื้อหาไม่สำเร็จ (AI ไม่ตอบสนองทุกช่วง)")
+    combined = "\n\n".join(note_blocks)
+    final_model = model or (model_used if "gpt-oss-120b" in model_used else None)
+
+    # ---- REDUCE (single pass) when all notes fit within one Groq request ----
+    reduce_budget = GROQ_SAFE_INPUT_TOKENS - sys_tokens - 200
+    if estimate_tokens(combined) <= reduce_budget:
+        _progress("กำลังเรียบเรียงรายงานฉบับสมบูรณ์จากข้อเท็จจริงทั้งหมด...", 0.65)
+        final_res = await call_ai_chat(
+            [
+                {"role": "system", "content": guarded_sys},
+                {
+                    "role": "user",
+                    "content": (
+                        "ข้อเท็จจริงที่สกัดจากเอกสารต้นฉบับทุกส่วนตามลำดับเวลา (จงเรียบเรียงเป็นรายงานฉบับสมบูรณ์หลายหน้า A4 "
+                        "เก็บรายละเอียดครบถ้วนทุกประเด็น แยกหัวข้อ <h2> ให้ทุกวาระ/ประเด็นหลัก (พร้อมบริบท เหตุผล ตัวเลข มติ และผู้รับผิดชอบของแต่ละเรื่อง) "
+                        "รวมประเด็นที่ซ้ำกันข้ามช่วง เป็นธรรมชาติ และยึดข้อเท็จจริงเหล่านี้เท่านั้น):\n\n" + combined
+                    ),
+                },
+            ],
+            model=final_model,
+            temperature=0.15,
+            max_tokens=8192,
+        )
+        total_latency += float(final_res["latency_ms"])
+        return {
+            "content": _normalize_report_headings(sanitize_thai_llm_output(final_res["content"])),
+            "model_used": final_res["model_used"],
+            "latency_ms": round(total_latency, 2),
+        }
+
+    # ---- SECTIONAL REDUCE: long meetings -> detailed sections per part + front matter (true multi-page) ----
+    section_budget = GROQ_SAFE_INPUT_TOKENS - estimate_tokens(_SECTION_WRITER_SYS) - 300
+    groups = _group_by_token_budget(note_blocks, min(section_budget, 4200))
+    n_groups = len(groups)
+    sections_html: list[str] = [""] * n_groups
+    digests: list[str] = [""] * n_groups
+    sec_sem = asyncio.Semaphore(2)
+    sec_done = 0
+    _progress(f"เนื้อหายาวมาก — กำลังเขียนรายงานแยก {n_groups} ส่วนแบบละเอียด (Sectional Reduce)...", 0.62)
+
+    async def _write_section(gi: int, blocks: list[str]) -> None:
+        nonlocal sec_done, total_latency
+        async with sec_sem:
+            try:
+                res = await call_ai_chat(
+                    [
+                        {"role": "system", "content": _SECTION_WRITER_SYS},
+                        {
+                            "role": "user",
+                            "content": f"ข้อเท็จจริงส่วนที่ {gi + 1}/{n_groups} ของการประชุม (เรียงตามเวลา):\n\n" + "\n\n".join(blocks),
+                        },
+                    ],
+                    model=final_model,
+                    temperature=0.15,
+                    max_tokens=4096,
+                )
+                raw = res["content"]
+                total_latency += float(res["latency_ms"])
+                if "===DIGEST===" in raw:
+                    html_part, digest_part = raw.split("===DIGEST===", 1)
+                else:
+                    html_part, digest_part = raw, html_to_plain_text(raw)[:1200]
+                sections_html[gi] = sanitize_thai_llm_output(markdown_to_clean_html(html_part.strip()))
+                digests[gi] = digest_part.strip()
+            except Exception:
+                sections_html[gi] = ""
+                digests[gi] = "\n".join(blocks)[:1200]
+        sec_done += 1
+        _progress(f"เขียนรายงานแล้ว {sec_done}/{n_groups} ส่วน", 0.62 + 0.25 * (sec_done / float(n_groups)))
+
+    await asyncio.gather(*(_write_section(gi, g) for gi, g in enumerate(groups)))
+
+    _progress("กำลังสร้างบทสรุปผู้บริหาร KPI กราฟ และตาราง Action Items รวม...", 0.9)
+    front_sys = f"{guarded_sys}\n\n{_FRONT_MATTER_INSTRUCTION}"
+    digest_budget = max(1500, GROQ_SAFE_INPUT_TOKENS - estimate_tokens(front_sys) - 200)
+    per_digest = max(250, digest_budget // max(1, n_groups))
+    digest_text = "\n\n".join(
+        f"### ส่วนที่ {i + 1}\n{_fit_to_token_budget(d, per_digest)}" for i, d in enumerate(digests) if d
     )
-    total_latency += float(final_res["latency_ms"])
+    top_html = ""
+    bottom_html = ""
+    try:
+        front_res = await call_ai_chat(
+            [
+                {"role": "system", "content": front_sys},
+                {"role": "user", "content": "ข้อเท็จจริงสำคัญของการประชุมทั้งหมด:\n\n" + digest_text},
+            ],
+            model=final_model,
+            temperature=0.15,
+            max_tokens=4096,
+        )
+        total_latency += float(front_res["latency_ms"])
+        model_used = front_res["model_used"]
+        fr = front_res["content"]
+        if "===BOTTOM===" in fr:
+            top_part, bottom_part = fr.split("===BOTTOM===", 1)
+        else:
+            top_part, bottom_part = fr, ""
+        top_html = sanitize_thai_llm_output(markdown_to_clean_html(top_part.strip()))
+        bottom_html = sanitize_thai_llm_output(markdown_to_clean_html(bottom_part.strip())) if bottom_part.strip() else ""
+    except Exception:
+        pass
+
+    body = "\n".join(s for s in sections_html if s)
+    full = "\n".join(x for x in (top_html, body, bottom_html) if x)
+    full = _renumber_h2_sections(full)
     return {
-        "content": sanitize_thai_llm_output(final_res["content"]),
-        "model_used": final_res["model_used"],
+        "content": full,
+        "model_used": model_used,
         "latency_ms": round(total_latency, 2),
     }
 

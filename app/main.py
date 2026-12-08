@@ -31,6 +31,7 @@ from app.ai_client import (
     extract_text_from_url,
     extract_title_from_html,
     fetch_verified_web_enrichment,
+    append_web_reference_box,
     get_effective_ai_config,
     html_to_docx_bytes,
     html_to_markdown,
@@ -903,7 +904,7 @@ async def api_summarize(
 
     try:
         ai_res = await smart_summarize_text(
-            extracted_text[:120_000],
+            extracted_text[:400_000],
             system_prompt=system_prompt,
             model=model_override,
         )
@@ -2850,13 +2851,21 @@ async def _run_bg_summarize_job(
             web_sources=web_sources,
         )
 
+        def _llm_progress(msg: str, frac: float) -> None:
+            _update_bg_job(
+                job_id,
+                status="running",
+                step_index=3,
+                progress_pct=int(62 + 25 * frac),
+                step_detail=f"{msg}{web_note}",
+            )
+
         ai_res = await smart_summarize_text(
-            extracted_text[:120_000],
+            extracted_text[:400_000],
             system_prompt=system_prompt,
             model=model_override,
+            progress_cb=_llm_progress,
         )
-
-        # Step 4: Format A4 corporate HTML
         current_step = 4
         _update_bg_job(
             job_id,
@@ -2868,6 +2877,7 @@ async def _run_bg_summarize_job(
 
         summary_html = sanitize_thai_llm_output(markdown_to_clean_html(ai_res["content"]))
         summary_html = summary_html.replace("{{date_th}}", date_th).replace("{{date}}", date_th).replace("{{author}}", author_name)
+        summary_html = append_web_reference_box(summary_html, web_sources)
         doc_title = title_input or extract_title_from_html(summary_html, fallback_title)
         if use_poonphol:
             summary_html = ensure_poonphol_structure(

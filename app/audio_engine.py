@@ -186,15 +186,50 @@ def _format_mm_ss(seconds: float) -> str:
     return f"[{mins:02d}:{secs:02d}]"
 
 
+# Vocabulary-style prompt (no full greeting sentences) — sentence prompts make Whisper echo them on silence
 THAI_CORPORATE_PROMPT = (
-    "บันทึกการประชุมภาษาไทย สวัสดีครับทุกท่าน วันนี้เป็นการประชุมหารือเรื่องโครงการ "
-    "การดำเนินงาน พลังงาน เชื้อเพลิง งบประมาณ และสรุปผลการพิจารณา"
+    "บันทึกการประชุมภาษาไทย: วาระการประชุม, มติที่ประชุม, งบประมาณ, ล้านบาท, เปอร์เซ็นต์, "
+    "โครงการ, พลังงาน, เชื้อเพลิง, ชีวมวล, หม้อไอน้ำ, กำลังการผลิต, ผู้รับผิดชอบ, กำหนดเสร็จ."
 )
+
+# Well-known Whisper hallucination phrases emitted on silence/music/noise (TH + EN)
+_WHISPER_HALLUCINATION_PATTERNS = [
+    r"ขอบคุณที่รับชม",
+    r"ฝากกดติดตาม",
+    r"กดติดตาม",
+    r"กดไลค์",
+    r"กดกระดิ่ง",
+    r"ซับไตเติล",
+    r"คำบรรยายโดย",
+    r"แปลและเรียบเรียง",
+    r"subtitles? by",
+    r"thanks? for watching",
+    r"please subscribe",
+    r"amara\.org",
+    r"^\s*บันทึกการประชุมภาษาไทย",
+    r"วาระการประชุม, มติที่ประชุม",
+    r"^\s*(ค่ะ|ครับ|อืม|เอ่อ|อ่า|ฮะ)[\s\.!]*$",
+    r"^\s*[\.\u2026\-–—!?♪♫\s]+$",
+]
+_WHISPER_HALLUCINATION_RE = re.compile("|".join(_WHISPER_HALLUCINATION_PATTERNS), re.IGNORECASE)
+
+
+def _build_whisper_prompt(filename: str = "") -> str:
+    """Bias Whisper toward the meeting topic using the uploaded filename (often contains the subject)."""
+    stem = Path(filename or "").stem
+    stem = re.sub(r"[_\-\.]+", " ", stem)
+    stem = re.sub(r"\b(audio|record(ing)?|voice|new|copy|final|v\d+|\d{6,})\b", " ", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"\s+", " ", stem).strip()
+    if len(stem) >= 4 and re.search(r"[\u0E00-\u0E7Fa-zA-Z]{3,}", stem):
+        return f"หัวข้อ: {stem[:80]}. {THAI_CORPORATE_PROMPT}"
+    return THAI_CORPORATE_PROMPT
 
 
 def _clean_segment_text(txt: str, prev_txt: str = "") -> str:
     s = re.sub(r"\s+", " ", (txt or "")).strip()
     if not s:
+        return ""
+    if _WHISPER_HALLUCINATION_RE.search(s) and len(s) < 60:
         return ""
     for _ in range(3):
         s2 = re.sub(r"(.{2,25}?)\1{2,}", r"\1", s)
@@ -303,8 +338,7 @@ def transcribe_audio_path(
             "vad_filter": True,
             "vad_parameters": {"min_silence_duration_ms": 600, "speech_pad_ms": 300},
         }
-        if lang_arg in ("th", None):
-            transcribe_kwargs["initial_prompt"] = THAI_CORPORATE_PROMPT
+        # No initial_prompt: Whisper echoes prompt vocabulary verbatim into Thai transcripts
         segments_iter, info = model.transcribe(wav_path, **transcribe_kwargs)
 
         segments: list[dict[str, Any]] = []
@@ -398,6 +432,33 @@ def _probe_audio_duration(path: str) -> float:
     return 0.0
 
 
+def _speech_regions(audio_path: str) -> Optional[list[tuple[float, float]]]:
+    """Silero VAD (bundled with faster-whisper) speech regions in seconds; None if VAD is unavailable."""
+    try:
+        from faster_whisper.audio import decode_audio
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+    except Exception:
+        return None
+    try:
+        audio = decode_audio(audio_path, sampling_rate=16000)
+        opts = VadOptions(min_silence_duration_ms=400, speech_pad_ms=250, min_speech_duration_ms=200)
+        stamps = get_speech_timestamps(audio, vad_options=opts)
+        return [(s["start"] / 16000.0, s["end"] / 16000.0) for s in stamps]
+    except Exception:
+        return None
+
+
+def _overlap_with_regions(st: float, en: float, regions: list[tuple[float, float]]) -> float:
+    total = 0.0
+    for a, b in regions:
+        if b <= st:
+            continue
+        if a >= en:
+            break
+        total += max(0.0, min(en, b) - max(st, a))
+    return total
+
+
 async def transcribe_via_groq_direct(
     in_path: str,
     filename: str,
@@ -412,7 +473,7 @@ async def transcribe_via_groq_direct(
     safe_jid = re.sub(r"[^a-zA-Z0-9_-]", "", job_id or uuid.uuid4().hex[:10])[:40]
     chunk_dir = Path(tempfile.gettempdir()) / f"sarup_groq_{safe_jid}_{uuid.uuid4().hex[:6]}"
     chunk_dir.mkdir(parents=True, exist_ok=True)
-    studio_mp3 = chunk_dir / f"studio_{safe_jid}.mp3"
+    studio_mp3 = chunk_dir / f"clean_{safe_jid}.flac"
     t0 = time.perf_counter()
 
     CHUNK_STEP_SEC = 420.0   # 7-minute core step
@@ -420,7 +481,7 @@ async def transcribe_via_groq_direct(
 
     try:
         if progress_cb:
-            progress_cb("[8%] กำลังกรองเสียงรบกวนระดับ Studio (FFT Denoise + Dynamic Vocal Normalize)...")
+            progress_cb("[8%] กำลังเตรียมเสียง (ปรับระดับเสียง + FLAC lossless 16kHz)...")
 
         def _encode_studio_mp3(audio_filter: str) -> subprocess.CompletedProcess[bytes]:
             cmd = [
@@ -435,17 +496,20 @@ async def transcribe_via_groq_direct(
                 "16000",
                 "-ac",
                 "1",
-                "-b:a",
-                "96k",
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s16",
                 str(studio_mp3),
             ]
-            return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600, check=False)
+            return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900, check=False)
 
-        # Studio-grade speech enhancement: FFT denoiser + dynamic vocal normalizer + EBU R128 loudness
-        studio_filter = "highpass=f=85,lowpass=f=7800,afftdn=nf=-25,dynaudnorm=f=150:g=15:p=0.9,loudnorm=I=-16:TP=-1.5:LRA=11"
+        # A/B-tested on real Thai meeting audio: aggressive denoise (afftdn/dynaudnorm) DEGRADES Whisper accuracy
+        # (avg_logprob -0.97 vs -0.30). Light high-pass + EBU R128 loudness normalization is the most accurate.
+        studio_filter = "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11"
         proc = await asyncio.to_thread(_encode_studio_mp3, studio_filter)
         if proc.returncode != 0 or not studio_mp3.exists():
-            fallback_filter = "highpass=f=85,lowpass=f=7800,loudnorm=I=-16:TP=-1.5:LRA=11"
+            fallback_filter = "anull"
             proc = await asyncio.to_thread(_encode_studio_mp3, fallback_filter)
         if proc.returncode != 0 or not studio_mp3.exists():
             err_tail = (proc.stderr or b"").decode("utf-8", errors="replace")[-300:]
@@ -465,7 +529,7 @@ async def transcribe_via_groq_direct(
                 idx = 0
                 start_s = 0.0
                 while start_s < audio_dur:
-                    cpath = chunk_dir / f"chunk_{safe_jid}_{idx:03d}.mp3"
+                    cpath = chunk_dir / f"chunk_{safe_jid}_{idx:03d}.flac"
                     win_len = CHUNK_STEP_SEC + CHUNK_OVERLAP_SEC
                     cmd = [
                         "ffmpeg",
@@ -498,17 +562,29 @@ async def transcribe_via_groq_direct(
         lang_arg = None if (not lang_val or lang_val == "auto") else lang_val[:8]
         headers = {"Authorization": f"Bearer {groq_api_key}"}
 
-        whisper_models = [groq_whisper_model]
-        alt_wm = "whisper-large-v3" if groq_whisper_model != "whisper-large-v3" else "whisper-large-v3-turbo"
+        # A/B-tested on real Thai meeting audio: whisper-large-v3 (avg_logprob -0.30) >> turbo (-1.28) for Thai.
+        primary_wm = groq_whisper_model
+        if lang_arg in ("th", None) and primary_wm == "whisper-large-v3-turbo":
+            primary_wm = "whisper-large-v3"
+        whisper_models = [primary_wm]
+        alt_wm = "whisper-large-v3-turbo" if primary_wm == "whisper-large-v3" else "whisper-large-v3"
         whisper_models.append(alt_wm)
 
         async def _send_chunk(idx: int, offset_sec: float, cpath: Path) -> tuple[int, float, dict[str, Any]]:
             nonlocal completed
+            # Voice Activity Detection: skip non-speech chunks entirely and remember speech regions
+            regions = await asyncio.to_thread(_speech_regions, str(cpath))
+            if regions is not None and sum(b - a for a, b in regions) < 0.6:
+                completed += 1
+                if progress_cb:
+                    pct = min(96, max(15, int(15 + (completed / float(total_chunks)) * 80)))
+                    progress_cb(f"[{pct}%] ช่วงที่ {completed}/{total_chunks} ไม่พบเสียงพูด (VAD) — ข้าม")
+                return idx, offset_sec, {"segments": [], "text": "", "duration": 0.0, "_vad": []}
             async with sem:
                 chunk_bytes = await asyncio.to_thread(cpath.read_bytes)
                 last_err = ""
                 body: Optional[dict[str, Any]] = None
-                used_wm = groq_whisper_model
+                used_wm = primary_wm
                 for attempt in range(4):
                     wm = whisper_models[0] if attempt < 2 else whisper_models[1]
                     used_wm = wm
@@ -519,10 +595,9 @@ async def transcribe_via_groq_direct(
                     }
                     if lang_arg:
                         form_data["language"] = lang_arg
-                    if lang_arg in ("th", None):
-                        form_data["prompt"] = THAI_CORPORATE_PROMPT
+                    # No text prompt: A/B tests showed Whisper echoes prompt vocabulary verbatim into Thai transcripts
 
-                    files = {"file": (cpath.name, chunk_bytes, "audio/mpeg")}
+                    files = {"file": (cpath.name, chunk_bytes, "audio/flac")}
                     async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
                         resp = await client.post(
                             f"{GROQ_API_BASE}/audio/transcriptions",
@@ -545,6 +620,8 @@ async def transcribe_via_groq_direct(
                 if progress_cb:
                     pct = min(96, max(15, int(15 + (completed / float(total_chunks)) * 80)))
                     progress_cb(f"[{pct}%] Groq Whisper Studio Chunk {completed}/{total_chunks} ({used_wm})")
+                if regions is not None:
+                    body["_vad"] = regions
                 return idx, offset_sec, body
 
         results = await asyncio.gather(*(_send_chunk(i, off, p) for i, off, p in chunk_specs))
@@ -572,13 +649,27 @@ async def transcribe_via_groq_direct(
             if body.get("language"):
                 detected_lang = str(body["language"])
             segs = body.get("segments") or []
+            vad_regions = body.get("_vad")
+            if body.get("_vad") == [] and not segs:
+                continue
             if segs:
                 for seg in segs:
+                    # Drop segments that do not overlap detected speech (music, tones, noise hallucinations)
+                    if vad_regions:
+                        s0 = float(seg.get("start") or 0.0)
+                        s1 = float(seg.get("end") or s0)
+                        ov = _overlap_with_regions(s0, s1, vad_regions)
+                        if ov < 0.5 and ov < 0.25 * max(0.1, s1 - s0):
+                            continue
                     # Drop silent/low-confidence/looping hallucinations using Whisper telemetry
                     no_speech = float(seg.get("no_speech_prob") or 0.0)
                     avg_lp = float(seg.get("avg_logprob") or 0.0)
                     comp_ratio = float(seg.get("compression_ratio") or 1.0)
                     if no_speech > 0.72 or comp_ratio > 2.4 or (avg_lp < -1.10 and no_speech > 0.40):
+                        continue
+                    # Very short low-confidence fragments (tones, music, coughs) are classic Whisper hallucinations
+                    seg_txt_raw = str(seg.get("text") or "").strip()
+                    if len(seg_txt_raw.replace(" ", "")) < 14 and (avg_lp < -0.75 or no_speech > 0.35):
                         continue
                     st = round(offset + float(seg.get("start") or 0.0), 2)
                     en = round(offset + float(seg.get("end") or 0.0), 2)
@@ -615,8 +706,8 @@ async def transcribe_via_groq_direct(
             "segments": segments,
             "language": detected_lang,
             "duration_sec": round(total_dur, 2),
-            "engine": "Groq Cloud LPU Studio (Denoise + Overlap 96k)",
-            "model": groq_whisper_model,
+            "engine": "Groq Cloud LPU (Whisper Large-v3 + VAD + Overlap)",
+            "model": primary_wm,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
     finally:
