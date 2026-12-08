@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=19" />
+  <link rel="stylesheet" href="/static/styles.css?v=20" />
 </head>
 <body>
   <!-- Status Pill (Minimalist Top Notification) -->
@@ -553,6 +553,7 @@
             <div class="tb-group">
               <button type="button" class="tb-btn" id="btn-insert-table" title="แทรกตาราง 3×3">ตาราง 3×3</button>
               <button type="button" class="tb-btn" id="btn-insert-hr" title="แทรกเส้นคั่น">เส้นคั่น</button>
+              <button type="button" class="tb-btn" id="btn-insert-pagebreak" title="แทรกตัวแบ่งหน้า A4 ใหม่ (Multi-Page PDF)">ขึ้นหน้าใหม่ A4</button>
             </div>
             <span class="tb-sep"></span>
             <div class="tb-group tb-right-group">
@@ -610,6 +611,8 @@
               <span id="editor-char-count">0 ตัวอักษร</span>
               <span>·</span>
               <span id="editor-read-time">อ่าน ~1 นาที</span>
+              <span>·</span>
+              <span id="editor-page-count">~1 หน้า A4</span>
             </div>
             <div class="statusbar-right">
               <span id="editor-doc-id-badge" class="mono-badge">ร่างใหม่</span>
@@ -1264,6 +1267,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=19"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>

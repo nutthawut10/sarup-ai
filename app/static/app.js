@@ -1020,6 +1020,18 @@
     const chars = text.length;
     const mins = Math.max(1, Math.ceil(words / 220));
 
+    const pageEl = $('editor-page-count');
+    if (pageEl) {
+      const paper = $('a4-paper');
+      const isLandscape = paper && paper.classList.contains('landscape');
+      // 1 A4 portrait page at 96dpi ≈ 1122px; landscape ≈ 794px
+      const pagePx = isLandscape ? 794 : 1122;
+      const explicitBreaks = editor.querySelectorAll('.a4-page-break').length;
+      const heightPages = paper ? Math.max(1, Math.ceil(paper.scrollHeight / pagePx)) : 1;
+      const pages = Math.max(heightPages, explicitBreaks + 1);
+      pageEl.textContent = `~${pages} หน้า A4`;
+    }
+
     $('editor-word-count').textContent = `${words.toLocaleString()} คำ`;
     $('editor-char-count').textContent = `${chars.toLocaleString()} ตัวอักษร`;
     $('editor-read-time').textContent = `อ่าน ~${mins} นาที`;
@@ -1367,6 +1379,19 @@
     $('a4-editor').focus();
     document.execCommand('insertHTML', false, '<hr /><p><br></p>');
     markDocDirty();
+  }
+
+  function insertPageBreak() {
+    const editor = $('a4-editor');
+    if (!editor) return;
+    editor.focus();
+    document.execCommand(
+      'insertHTML',
+      false,
+      '<div class="a4-page-break" contenteditable="false"><span>ขึ้นหน้า A4 ใหม่</span></div><p><br></p>'
+    );
+    markDocDirty();
+    updateEditorStats();
   }
 
   /* In-Editor AI Assistant */
@@ -2399,6 +2424,7 @@
     });
     $('btn-insert-table')?.addEventListener('click', insertTable3x3);
     $('btn-insert-hr')?.addEventListener('click', insertDivider);
+    $('btn-insert-pagebreak')?.addEventListener('click', insertPageBreak);
     $('btn-toggle-orientation')?.addEventListener('click', () => {
       applyOrientation(state.currentDoc.page_orientation === 'landscape' ? 'portrait' : 'landscape');
       markDocDirty();

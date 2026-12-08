@@ -2785,3 +2785,76 @@ table.corp-table td {
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
+
+/* ==================== MULTI-PAGE A4 WORKSPACE & PRINT PAGINATION ==================== */
+.a4-paper.portrait {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent calc(297mm - 1px),
+    rgba(0, 122, 94, 0.22) calc(297mm - 1px),
+    rgba(0, 122, 94, 0.22) 297mm
+  );
+}
+
+.a4-page-break {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 22px 0;
+  user-select: none;
+  color: #64748B;
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+
+.a4-page-break::before,
+.a4-page-break::after {
+  content: "";
+  flex: 1;
+  border-top: 1.5px dashed #94A3B8;
+}
+
+@media print {
+  .a4-paper.portrait {
+    background-image: none !important;
+  }
+
+  .a4-page-break {
+    height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    visibility: hidden !important;
+    page-break-before: always !important;
+    break-before: page !important;
+  }
+
+  .a4-page-break::before,
+  .a4-page-break::after,
+  .a4-page-break span {
+    display: none !important;
+  }
+
+  #a4-editor thead {
+    display: table-header-group !important;
+  }
+
+  #a4-editor tr,
+  #a4-editor .corp-chart-card,
+  #a4-editor .corp-kpi-row,
+  #a4-editor .corp-exec-box,
+  #a4-editor .corp-web-ref,
+  #a4-editor .corp-sign-block,
+  #a4-editor .corp-sign-dual {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #a4-editor h1,
+  #a4-editor h2,
+  #a4-editor h3 {
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+}

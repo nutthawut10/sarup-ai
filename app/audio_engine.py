@@ -301,7 +301,7 @@ def transcribe_audio_path(
             "no_speech_threshold": 0.6,
             "log_prob_threshold": -1.0,
             "vad_filter": True,
-            "vad_parameters": {"min_silence_duration_ms": 600, "speech_pad_ms": 300, "threshold": 0.45},
+            "vad_parameters": {"min_silence_duration_ms": 600, "speech_pad_ms": 300},
         }
         if lang_arg in ("th", None):
             transcribe_kwargs["initial_prompt"] = THAI_CORPORATE_PROMPT
@@ -390,35 +390,37 @@ async def transcribe_via_groq_direct(
 
     try:
         if progress_cb:
-            progress_cb("[8%] กำลังแปลงและแบ่งไฟล์เสียงเป็น 10 นาที MP3 สำหรับ Groq Whisper...")
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            in_path,
-            "-vn",
-            "-af",
-            "highpass=f=80,lowpass=f=7600,loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "-b:a",
-            "64k",
-            "-f",
-            "segment",
-            "-segment_time",
-            "600",
-            chunk_pattern,
-        ]
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=600,
-            check=False,
-        )
+            progress_cb("[8%] กำลังกรองเสียงรบกวน (Denoise + Dynamic Normalize) และแบ่งไฟล์เสียง 8 นาที MP3 96k...")
+
+        def _run_ffmpeg_split(audio_filter: str) -> subprocess.CompletedProcess[bytes]:
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-i",
+                in_path,
+                "-vn",
+                "-af",
+                audio_filter,
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-b:a",
+                "96k",
+                "-f",
+                "segment",
+                "-segment_time",
+                "480",
+                chunk_pattern,
+            ]
+            return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600, check=False)
+
+        # Studio-grade speech enhancement: FFT denoiser + dynamic vocal normalizer + EBU R128 loudness
+        studio_filter = "highpass=f=85,lowpass=f=7800,afftdn=nf=-25,dynaudnorm=f=150:g=15:p=0.9,loudnorm=I=-16:TP=-1.5:LRA=11"
+        proc = await asyncio.to_thread(_run_ffmpeg_split, studio_filter)
+        if proc.returncode != 0:
+            fallback_filter = "highpass=f=85,lowpass=f=7800,loudnorm=I=-16:TP=-1.5:LRA=11"
+            proc = await asyncio.to_thread(_run_ffmpeg_split, fallback_filter)
         if proc.returncode != 0:
             err_tail = (proc.stderr or b"").decode("utf-8", errors="replace")[-300:]
             raise RuntimeError(f"ffmpeg split failed: {err_tail.strip()}")
@@ -448,34 +450,55 @@ async def transcribe_via_groq_direct(
                     form_data["prompt"] = THAI_CORPORATE_PROMPT
 
                 chunk_bytes = await asyncio.to_thread(cpath.read_bytes)
-                files = {"file": (cpath.name, chunk_bytes, "audio/mpeg")}
-                async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
-                    resp = await client.post(
-                        f"{GROQ_API_BASE}/audio/transcriptions",
-                        headers=headers,
-                        data=form_data,
-                        files=files,
-                    )
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"Groq Whisper HTTP {resp.status_code}: {resp.text[:300]}")
-                body = resp.json()
+                last_err = ""
+                body: Optional[dict[str, Any]] = None
+                for attempt in range(4):
+                    files = {"file": (cpath.name, chunk_bytes, "audio/mpeg")}
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
+                        resp = await client.post(
+                            f"{GROQ_API_BASE}/audio/transcriptions",
+                            headers=headers,
+                            data=form_data,
+                            files=files,
+                        )
+                    if resp.status_code == 200:
+                        body = resp.json()
+                        break
+                    last_err = f"Groq Whisper HTTP {resp.status_code}: {resp.text[:250]}"
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                        await asyncio.sleep(2.5 * (attempt + 1))
+                        continue
+                    raise RuntimeError(last_err)
+                if body is None:
+                    raise RuntimeError(last_err or "Groq Whisper failed")
+
                 completed += 1
                 if progress_cb:
                     pct = min(96, max(15, int(15 + (completed / float(total_chunks)) * 80)))
-                    progress_cb(f"[{pct}%] Groq Whisper Chunk {completed}/{total_chunks} ({groq_whisper_model})")
+                    progress_cb(f"[{pct}%] Groq Whisper Studio Chunk {completed}/{total_chunks} ({groq_whisper_model})")
                 return idx, body
 
         results = await asyncio.gather(*(_send_chunk(i, p) for i, p in enumerate(chunk_files)))
         results.sort(key=lambda x: x[0])
 
         segments: list[dict[str, Any]] = []
-        lines: list[str] = []
+        paragraphs: list[str] = []
+        cur_para: list[str] = []
+        cur_para_ts = ""
+        last_end_sec = -10.0
         prev_clean = ""
         total_dur = 0.0
         detected_lang = lang_arg or "th"
 
+        def _flush_para() -> None:
+            nonlocal cur_para, cur_para_ts
+            if cur_para:
+                paragraphs.append(f"{cur_para_ts} {' '.join(cur_para)}".strip())
+                cur_para = []
+                cur_para_ts = ""
+
         for idx, body in results:
-            offset = idx * 600.0
+            offset = idx * 480.0
             c_dur = float(body.get("duration") or 0.0)
             total_dur = max(total_dur, offset + c_dur)
             if body.get("language"):
@@ -483,6 +506,11 @@ async def transcribe_via_groq_direct(
             segs = body.get("segments") or []
             if segs:
                 for seg in segs:
+                    # Drop silent/low-confidence hallucinations using Whisper telemetry
+                    no_speech = float(seg.get("no_speech_prob") or 0.0)
+                    avg_lp = float(seg.get("avg_logprob") or 0.0)
+                    if no_speech > 0.78 or (avg_lp < -1.15 and no_speech > 0.45):
+                        continue
                     txt = _clean_segment_text(str(seg.get("text") or ""), prev_clean)
                     if not txt:
                         continue
@@ -491,21 +519,31 @@ async def transcribe_via_groq_direct(
                     en = round(offset + float(seg.get("end") or 0.0), 2)
                     ts = _format_mm_ss(st)
                     segments.append({"start": st, "end": en, "timestamp": ts, "text": txt})
-                    lines.append(f"{ts} {txt}")
+
+                    # Natural paragraph grouping on speaker pauses > 2.5s or every 4 utterances
+                    if not cur_para:
+                        cur_para_ts = ts
+                    elif (st - last_end_sec) >= 2.5 or len(cur_para) >= 4:
+                        _flush_para()
+                        cur_para_ts = ts
+                    cur_para.append(txt)
+                    last_end_sec = en
             else:
                 txt = _clean_segment_text(str(body.get("text") or ""), prev_clean)
                 if txt:
                     prev_clean = txt
                     ts = _format_mm_ss(offset)
                     segments.append({"start": offset, "end": round(offset + c_dur, 2), "timestamp": ts, "text": txt})
-                    lines.append(f"{ts} {txt}")
+                    _flush_para()
+                    paragraphs.append(f"{ts} {txt}")
 
+        _flush_para()
         return {
-            "transcript": "\n".join(lines).strip(),
+            "transcript": "\n\n".join(paragraphs).strip(),
             "segments": segments,
             "language": detected_lang,
             "duration_sec": round(total_dur, 2),
-            "engine": "Groq Cloud LPU (Direct)",
+            "engine": "Groq Cloud LPU Studio (Denoise + 96k)",
             "model": groq_whisper_model,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -580,4 +618,13 @@ async def transcribe_audio_file_async(
     data: bytes,
     language: Optional[str] = None,
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(transcribe_audio_file, filename, data, language)
+    if not data:
+        raise ValueError("ไม่พบข้อมูลเสียงในไฟล์ที่อัปโหลด")
+    ext = os.path.splitext((filename or "audio.webm").lower())[1]
+    if not ext or len(ext) > 10:
+        ext = ".webm"
+    with tempfile.TemporaryDirectory(prefix="sarup_audio_mem_") as tmpdir:
+        in_path = os.path.join(tmpdir, f"input{ext}")
+        with open(in_path, "wb") as f:
+            f.write(data)
+        return await transcribe_audio_path_async(in_path, filename, language=language)

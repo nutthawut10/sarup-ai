@@ -444,9 +444,9 @@ PPG_CONTEXT_MEETING_RULES = (
     "     <div class=\"corp-chart\" data-chart='{\"type\":\"hbar\",\"title\":\"ชื่อกราฟภาษาไทย\",\"unit\":\"หน่วย เช่น ลบ./เดือน หรือ %\",\"items\":[{\"label\":\"รายการ 1\",\"value\":2.4},{\"label\":\"รายการ 2\",\"value\":2.04}]}'></div>\n"
     "     (ใช้ type \"hbar\" สำหรับเปรียบเทียบแนวนอนชื่อยาว หรือ \"bar\" สำหรับกราฟแท่งแนวตั้ง — ใส่เฉพาะตัวเลขจริงจากต้นฉบับเท่านั้น ห้ามเมคตัวเลข)\n"
     "   - **ตารางเปรียบเทียบ / Action Items:** ใช้ <table class=\"corp-table\"><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table> สำหรับเปรียบเทียบทางเลือก สเปก ข้อดี/ข้อเสีย หรือตารางแผนงาน (ลำดับ | ประเด็น / งานที่ต้องดำเนินการ | ผู้รับผิดชอบ | กำหนดเวลา | สถานะ)\n"
-    "3. **การจัดหัวข้อและภาษาที่เป็นธรรมชาติเหมือนคนทำงานมืออาชีพเขียนจริง:**\n"
-    "   - จัดหัวข้อ (<h2>1. ...</h2>, <h2>2. ...</h2>, ...) **ตามลำดับและบริบทจริงที่พูดคุยในต้นฉบับ** — ห้ามบังคับสร้างหัวข้อที่ไม่ได้พูดถึง\n"
-    "   - เขียนเป็นย่อหน้าภาษาไทยที่ลื่นไหล เชื่อมโยงเหตุและผลได้ชัดเจน สลับกับข้อย่อยมีคำนำตัวหนา (เช่น <strong>ประเด็นปัญหา:</strong>, <strong>ข้อสรุป:</strong>) เพื่อให้อ่านง่ายและครบทุกสาระสำคัญ เก็บตัวเลข ชื่อคน หน่วยงาน และเงื่อนไขครบถ้วน\n"
+    "3. **ความละเอียดและรองรับรายงานหลายหน้า A4 (Multi-Page Exhaustive Report):**\n"
+    "   - **ไม่ต้องบีบเนื้อหาให้จบใน 1 หน้า A4** — หากต้นฉบับหรือการประชุมมีรายละเอียดมาก จงเขียนรายงานฉบับสมบูรณ์แบบ **หลายหน้า (2–6+ หน้า A4)** แยกหัวข้อ (<h2>1. ...</h2>, <h2>2. ...</h2>, ...) ตามลำดับและบริบทจริงที่พูดคุยอย่างละเอียดครบถ้วน\n"
+    "   - เขียนเป็นย่อหน้าภาษาไทยที่ลื่นไหล เป็นธรรมชาติเหมือนนักวิเคราะห์/เลขานุการมืออาชีพเขียนส่งผู้บริหาร เชื่อมโยงเหตุและผลชัดเจน สลับกับข้อย่อยมีคำนำตัวหนา (เช่น <strong>ประเด็นปัญหา:</strong>, <strong>ข้อสรุป:</strong>) เก็บตัวเลข ชื่อคน หน่วยงาน และเงื่อนไขครบถ้วน\n"
     "   - ห้ามใช้อีโมจิ ห้ามใช้สำนวนแชทบอท (ไม่ต้องสร้างหัวกระดาษโลโก้หรือบล็อกลายเซ็นเอง ระบบจะประกอบหัวกระดาษ PPG และบล็อกลงนามให้อัตโนมัติ)\n"
     "4. ส่งคืนเป็น HTML สะอาดเท่านั้น (ไม่ใส่ <html>, <head>, <body> และไม่ใส่ ```html)"
 )
@@ -907,7 +907,7 @@ async def smart_summarize_text(
             {"role": "system", "content": guarded_sys},
             {"role": "user", "content": f"เนื้อหาต้นฉบับ:\n\n{cleaned}"},
         ]
-        res = await call_ai_chat(messages, model=model, temperature=0.15, max_tokens=4096)
+        res = await call_ai_chat(messages, model=model, temperature=0.15, max_tokens=8192)
         res["content"] = sanitize_thai_llm_output(res["content"])
         return res
 
@@ -933,7 +933,7 @@ async def smart_summarize_text(
             ],
             model=model,
             temperature=0.1,
-            max_tokens=1200,
+            max_tokens=1800,
         )
         note_clean = sanitize_thai_llm_output(res["content"])
         if note_clean:
@@ -941,21 +941,21 @@ async def smart_summarize_text(
         total_latency += float(res["latency_ms"])
         model_used = res["model_used"]
 
-    combined = "\n\n".join(extracted_notes)[:24_000]
+    combined = "\n\n".join(extracted_notes)[:48_000]
     final_res = await call_ai_chat(
         [
             {"role": "system", "content": guarded_sys},
             {
                 "role": "user",
                 "content": (
-                    "ข้อเท็จจริงที่สกัดจากเอกสารต้นฉบับทุกส่วน (จงเรียบเรียงเป็นเอกสารฉบับเดียวที่สมบูรณ์ "
-                    "เป็นธรรมชาติ ไม่ซ้ำซ้อน และยึดข้อเท็จจริงเหล่านี้เท่านั้น):\n\n" + combined
+                    "ข้อเท็จจริงที่สกัดจากเอกสารต้นฉบับทุกส่วน (จงเรียบเรียงเป็นรายงานฉบับสมบูรณ์แบบหลายหน้า A4 ได้ตามความเหมาะสม "
+                    "เก็บรายละเอียดครบถ้วนทุกประเด็น เป็นธรรมชาติ ไม่ซ้ำซ้อน และยึดข้อเท็จจริงเหล่านี้เท่านั้น):\n\n" + combined
                 ),
             },
         ],
         model=model_used or model,
         temperature=0.15,
-        max_tokens=4096,
+        max_tokens=8192,
     )
     total_latency += float(final_res["latency_ms"])
     return {
@@ -1812,6 +1812,12 @@ class _HtmlToDocxBuilder(HTMLParser):
 
         if self.skip_depth > 0:
             self.skip_depth += 1
+            return
+
+        if "a4-page-break" in cls_tokens:
+            self.doc.add_page_break()
+            self.current_para = None
+            self.skip_depth = 1
             return
 
         if t == "svg" or "corp-letterhead" in cls_tokens:
