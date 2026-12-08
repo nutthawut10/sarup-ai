@@ -1805,7 +1805,12 @@ def _inline_md_to_html(text: str) -> str:
 
 
 def _strip_unsafe_html(html_str: str) -> str:
-    cleaned = re.sub(r"(?is)<script.*?>.*?</script>", "", html_str)
+    cleaned = re.sub(r"(?is)<!DOCTYPE[^>]*>", "", html_str)
+    cleaned = re.sub(r"(?is)<head\b[^>]*>.*?</head>", "", cleaned)
+    cleaned = re.sub(r"(?is)<title\b[^>]*>.*?</title>", "", cleaned)
+    cleaned = re.sub(r"(?is)<(?:meta|link)\b[^>]*>", "", cleaned)
+    cleaned = re.sub(r"(?is)</?(?:html|body)\b[^>]*>", "", cleaned)
+    cleaned = re.sub(r"(?is)<script.*?>.*?</script>", "", cleaned)
     cleaned = re.sub(r"(?is)<style.*?>.*?</style>", "", cleaned)
     cleaned = re.sub(r"(?i)\son\w+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", "", cleaned)
     cleaned = re.sub(r"(?i)javascript:", "", cleaned)

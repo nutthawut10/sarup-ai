@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=21" />
+  <link rel="stylesheet" href="/static/styles.css?v=23" />
 </head>
 <body>
   <!-- Status Pill (Minimalist Top Notification) -->
@@ -558,6 +558,7 @@
             </div>
             <span class="tb-sep"></span>
             <div class="tb-group tb-right-group">
+              <button type="button" class="tb-btn tb-pageview-btn" id="btn-page-view" title="ดูตัวอย่างแบ่งหน้ากระดาษ A4 แบบ Word">มุมมองหน้า A4</button>
               <button type="button" class="tb-btn" id="btn-toggle-orientation" title="สลับแนวตั้ง / แนวนอน A4">แนวตั้ง A4</button>
               <button type="button" class="tb-btn tb-focus-btn" id="btn-focus-mode" title="โหมดโฟกัสการเขียน">โหมดโฟกัส</button>
             </div>
@@ -601,6 +602,9 @@
           <div class="a4-stage" id="a4-stage">
             <div id="a4-paper" class="a4-paper portrait">
               <div id="a4-editor" class="a4-editor" contenteditable="true" spellcheck="true" data-placeholder="เริ่มพิมพ์เอกสารของคุณที่นี่ หรือพิมพ์ /ai ตามด้วยคำสั่งแล้วกด Enter..."></div>
+            </div>
+            <div id="a4-pages" class="a4-pages hidden" title="ดับเบิลคลิกเพื่อแก้ไขเอกสาร">
+              <div id="a4-pages-scaler" class="a4-pages-scaler"></div>
             </div>
           </div>
 
@@ -1268,6 +1272,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/app.js?v=23"></script>
 </body>
 </html>

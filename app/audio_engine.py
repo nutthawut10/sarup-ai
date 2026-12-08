@@ -616,6 +616,41 @@ async def transcribe_via_groq_direct(
                 if body is None:
                     raise RuntimeError(last_err or "Groq Whisper failed")
 
+                # Whisper temperature fallback: low-confidence / looping chunk -> retry at T=0.2, keep the better pass
+                def _chunk_quality(b: dict[str, Any]) -> float:
+                    ss = b.get("segments") or []
+                    if not ss:
+                        return -9.0
+                    tot = sum(max(0.01, float(s.get("end") or 0) - float(s.get("start") or 0)) for s in ss)
+                    lp = sum(float(s.get("avg_logprob") or -2.0) * max(0.01, float(s.get("end") or 0) - float(s.get("start") or 0)) for s in ss) / tot
+                    loops = sum(1 for s in ss if float(s.get("compression_ratio") or 1.0) > 2.4)
+                    return lp - 0.35 * loops
+
+                q0 = _chunk_quality(body)
+                if q0 < -0.85:
+                    try:
+                        retry_form = dict(form_data)
+                        retry_form["model"] = used_wm
+                        retry_form["temperature"] = "0.2"
+                        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
+                            r2 = await client.post(
+                                f"{GROQ_API_BASE}/audio/transcriptions",
+                                headers=headers,
+                                data=retry_form,
+                                files={"file": (cpath.name, chunk_bytes, "audio/flac")},
+                            )
+                        if r2.status_code == 200:
+                            b2 = r2.json()
+                            # Accept only if clearly more confident AND it does not drop content (coverage guard)
+                            len0 = len(re.sub(r"\s+", "", str(body.get("text") or "")))
+                            len2 = len(re.sub(r"\s+", "", str(b2.get("text") or "")))
+                            end0 = max([float(s.get("end") or 0) for s in (body.get("segments") or [])] or [0.0])
+                            end2 = max([float(s.get("end") or 0) for s in (b2.get("segments") or [])] or [0.0])
+                            if _chunk_quality(b2) > q0 + 0.08 and len2 >= 0.9 * len0 and end2 >= end0 - 3.0:
+                                body = b2
+                    except Exception:
+                        pass
+
                 completed += 1
                 if progress_cb:
                     pct = min(96, max(15, int(15 + (completed / float(total_chunks)) * 80)))

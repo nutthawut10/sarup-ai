@@ -506,6 +506,7 @@
       setFocusMode(false);
     }
     if (page === 'docs') { loadDocuments(); loadUploads(true); }
+    if (page === 'editor' && state.pageView) requestAnimationFrame(() => renderPageView());
     if (page === 'templates') loadTemplates();
     if (page === 'admin') {
       loadHealth();
@@ -772,7 +773,124 @@
     }
   }
 
-  function toggleVoiceRecording() {
+  /* Live recording: capture high-quality audio (MediaRecorder) + optional live Web Speech draft,
+     then re-transcribe the real recording server-side with Whisper Large-v3 for maximum accuracy. */
+  function pickRecorderMime() {
+    const cands = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+    return cands.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+  }
+
+  function stopVoiceRecording() {
+    const rec = state.recognition;
+    state.recognition = null;
+    try { rec?.stop(); } catch (_) { /* ignore */ }
+    try {
+      if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') state.mediaRecorder.stop();
+    } catch (_) { /* ignore */ }
+  }
+
+  async function toggleVoiceRecording() {
+    if (state.isRecording) {
+      stopVoiceRecording();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      showIsland('เบราว์เซอร์นี้ไม่รองรับการอัดเสียง (แนะนำ Chrome / Edge / Safari รุ่นใหม่)', 'error', 4000);
+      return;
+    }
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          sampleRate: 48000,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+    } catch (err) {
+      showIsland(`ไม่สามารถเปิดไมโครโฟนได้: ${err.message || err.name}`, 'error', 4000);
+      return;
+    }
+
+    const mime = pickRecorderMime();
+    const recorder = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 128000 } : undefined);
+    const chunks = [];
+    const startedAt = Date.now();
+    state.mediaRecorder = recorder;
+    state.isRecording = true;
+
+    recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    recorder.onstop = async () => {
+      clearInterval(state.recTimer);
+      stream.getTracks().forEach((t) => t.stop());
+      state.isRecording = false;
+      state.mediaRecorder = null;
+      $('btn-toggle-mic').classList.remove('recording');
+      $('mic-btn-label').textContent = 'เริ่มอัดเสียงสด';
+
+      const secs = Math.round((Date.now() - startedAt) / 1000);
+      if (!chunks.length || secs < 1) {
+        $('audio-status-line').textContent = 'ไม่ได้รับเสียงจากไมโครโฟน';
+        return;
+      }
+      const type = recorder.mimeType || mime || 'audio/webm';
+      const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm';
+      const ts = new Date();
+      const stamp = `${ts.getFullYear()}${String(ts.getMonth() + 1).padStart(2, '0')}${String(ts.getDate()).padStart(2, '0')}_${String(ts.getHours()).padStart(2, '0')}${String(ts.getMinutes()).padStart(2, '0')}`;
+      const file = new File([new Blob(chunks, { type })], `บันทึกเสียงสด_${stamp}.${ext}`, { type });
+
+      handleSelectedAudioFile(file);
+      const langSel = $('audio-transcribe-lang');
+      const micLang = ($('audio-lang-select')?.value || 'th-TH').slice(0, 2).toLowerCase();
+      if (langSel && [...langSel.options].some((o) => o.value === micLang)) langSel.value = micLang;
+      $('audio-status-line').textContent = `อัดเสียงเสร็จ (${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}) — กำลังถอดเสียงความแม่นยำสูงด้วย Whisper Large-v3 แทนข้อความร่าง...`;
+      await transcribeAudioFirst();
+    };
+
+    recorder.start(1000);
+    $('btn-toggle-mic').classList.add('recording');
+    $('audio-status-line').textContent = 'กำลังอัดเสียงคุณภาพสูง (ลดเสียงรบกวน + ปรับระดับเสียงอัตโนมัติ) — กดหยุดเมื่อพูดจบ ระบบจะถอดเสียงด้วย Whisper Large-v3 ให้อัตโนมัติ';
+    showIsland('เริ่มอัดเสียงแล้ว', 'info', 2000);
+    state.recTimer = setInterval(() => {
+      const s = Math.round((Date.now() - startedAt) / 1000);
+      $('mic-btn-label').textContent = `หยุดอัดเสียง (${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')})`;
+    }, 1000);
+
+    // Optional live draft via Web Speech API (replaced by the Whisper result after stopping)
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRec) {
+      try {
+        const rec = new SpeechRec();
+        rec.lang = $('audio-lang-select').value || 'th-TH';
+        rec.continuous = true;
+        rec.interimResults = true;
+        let baseText = '';
+        rec.onresult = (event) => {
+          let finalChunk = '';
+          let interimChunk = '';
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const t = event.results[i][0].transcript;
+            if (event.results[i].isFinal) finalChunk += `${t} `;
+            else interimChunk += t;
+          }
+          if (finalChunk) baseText += finalChunk;
+          $('sum-audio-transcript').value = `[ร่างสด — จะถูกแทนที่ด้วยผล Whisper]\n${(baseText + interimChunk).trim()}`;
+        };
+        rec.onend = () => { if (state.isRecording && state.recognition === rec) { try { rec.start(); } catch (_) { /* ignore */ } } };
+        rec.onerror = () => { /* live draft is best-effort only */ };
+        state.recognition = rec;
+        rec.start();
+      } catch (_) {
+        state.recognition = null;
+      }
+    }
+  }
+
+  function toggleVoiceRecordingLegacy() {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
       showIsland('เบราว์เซอร์นี้ไม่รองรับ Web Speech API (แนะนำ Chrome / Edge)', 'error', 4000);
@@ -1021,7 +1139,7 @@
     const mins = Math.max(1, Math.ceil(words / 220));
 
     const pageEl = $('editor-page-count');
-    if (pageEl) {
+    if (pageEl && !state.pageView) {
       const paper = $('a4-paper');
       const isLandscape = paper && paper.classList.contains('landscape');
       // 1 A4 portrait page at 96dpi ≈ 1122px; landscape ≈ 794px
@@ -1050,6 +1168,7 @@
     state.isDirty = true;
     setAutoSaveBadge('dirty', 'ยังไม่บันทึก');
     updateEditorStats();
+    schedulePageRender();
   }
 
   function applyOrientation(orientation) {
@@ -1073,6 +1192,323 @@
       document.head.appendChild(styleEl);
     }
     styleEl.textContent = `@page { size: A4 ${orient}; margin: 15mm; }`;
+    if (state.pageView) schedulePageRender();
+  }
+
+  /* ==================== WORD-LIKE A4 PAGE VIEW (smart pagination) ==================== */
+  const PAGE_BREAK_MIN_SPACE_MM = 22; // only split a block if at least ~3 lines of space remain on the page
+  const ATOMIC_BLOCK_RE = /(^|\s)(corp-[\w-]+|a4-page-break)(\s|$)/;
+
+  function mmToPx(mm) { return (mm * 96) / 25.4; }
+
+  function isKeepWithNext(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (/^H[1-6]$/.test(el.tagName)) return true;
+    if (el.tagName === 'P') {
+      const t = (el.textContent || '').trim();
+      if (!t) return false;
+      if (t.length < 100 && /[:：]$/.test(t)) return true; // lead-in line ("ประเด็นสำคัญ:")
+      const fe = el.firstElementChild;
+      if (el.children.length === 1 && fe && fe.tagName === 'STRONG' && fe.textContent.trim() === t && t.length < 120) return true;
+    }
+    return false;
+  }
+
+  function flattenBlocks(container) {
+    const out = [];
+    const walk = (node) => {
+      Array.from(node.childNodes).forEach((n) => {
+        if (n.nodeType === 3) {
+          if (n.textContent.trim()) {
+            const p = document.createElement('p');
+            p.textContent = n.textContent.trim();
+            out.push(p);
+          }
+          return;
+        }
+        if (n.nodeType !== 1) return;
+        if (['META', 'TITLE', 'LINK', 'HEAD', 'STYLE', 'SCRIPT', 'NOSCRIPT'].includes(n.tagName)) return;
+        const cls = typeof n.className === 'string' ? n.className : '';
+        const isWrapper = ['DIV', 'SECTION', 'ARTICLE', 'MAIN'].includes(n.tagName)
+          && !ATOMIC_BLOCK_RE.test(cls) && !n.getAttribute('style') && n.children.length > 1;
+        if (isWrapper) { walk(n); return; }
+        out.push(n);
+      });
+    };
+    walk(container);
+    return out;
+  }
+
+  function createSheet(host, orient) {
+    const sheet = document.createElement('div');
+    sheet.className = `a4-sheet ${orient}`;
+    const body = document.createElement('div');
+    body.className = 'a4-sheet-body a4-editor';
+    const foot = document.createElement('div');
+    foot.className = 'a4-sheet-footer';
+    sheet.append(body, foot);
+    host.appendChild(sheet);
+    return { sheet, body, foot };
+  }
+
+  const overflows = (body, limit) => body.scrollHeight > limit + 1;
+
+  function splitRows(table, body, limit, force = false) {
+    const rows = Array.from(table.tBodies[0]?.rows || []);
+    if (rows.length < 2) return null;
+    const thead = table.tHead;
+    const part = table.cloneNode(false);
+    if (thead) part.appendChild(thead.cloneNode(true));
+    const tb = document.createElement('tbody');
+    part.appendChild(tb);
+    body.appendChild(part);
+    let moved = 0;
+    for (const r of rows) {
+      tb.appendChild(r.cloneNode(true));
+      if (overflows(body, limit)) { tb.removeChild(tb.lastChild); break; }
+      moved++;
+    }
+    if (moved < 1 || (!force && moved < 2 && rows.length >= 3)) { body.removeChild(part); return null; }
+    if (moved === rows.length) return { rest: null };
+    const rest = table.cloneNode(false);
+    if (thead) rest.appendChild(thead.cloneNode(true)); // repeat header row on the next page (like Word)
+    const tb2 = document.createElement('tbody');
+    rows.slice(moved).forEach((r) => tb2.appendChild(r.cloneNode(true)));
+    rest.appendChild(tb2);
+    return { rest };
+  }
+
+  function splitListItems(list, body, limit, force = false) {
+    const items = Array.from(list.children).filter((c) => c.tagName === 'LI');
+    if (items.length === 0) return null;
+    const part = list.cloneNode(false);
+    body.appendChild(part);
+    let moved = 0;
+    for (const li of items) {
+      part.appendChild(li.cloneNode(true));
+      if (overflows(body, limit)) { part.removeChild(part.lastChild); break; }
+      moved++;
+    }
+    // If no full <li> fits (e.g. a single giant <li> with nested list or long prose), try splitting that first <li>
+    if (moved === 0 && force && items.length >= 1) {
+      const firstLi = items[0];
+      const nestedList = Array.from(firstLi.children).find((c) => c.tagName === 'UL' || c.tagName === 'OL');
+      if (nestedList) {
+        const liHead = firstLi.cloneNode(true);
+        const nlInHead = Array.from(liHead.children).find((c) => c.tagName === nestedList.tagName);
+        if (nlInHead) nlInHead.remove();
+        part.appendChild(liHead);
+        if (!overflows(body, limit)) {
+          const spNested = splitListItems(nestedList, liHead, limit, true);
+          const rest = list.cloneNode(false);
+          if (spNested && spNested.rest) {
+            const contLi = document.createElement('li');
+            contLi.className = 'a4-cont-li';
+            contLi.appendChild(spNested.rest);
+            rest.appendChild(contLi);
+          } else {
+            const contLi = document.createElement('li');
+            contLi.className = 'a4-cont-li';
+            contLi.appendChild(nestedList.cloneNode(true));
+            rest.appendChild(contLi);
+          }
+          items.slice(1).forEach((li) => rest.appendChild(li.cloneNode(true)));
+          return { rest: rest.children.length ? rest : null };
+        }
+        part.removeChild(liHead);
+      }
+      body.removeChild(part);
+      return null;
+    }
+    if (moved < 1) { body.removeChild(part); return null; }
+    // Keep at least 1 item on the next page only if it's a tiny orphan on a non-forced split
+    if (!force && moved >= 2 && items.length - moved === 1 && items[items.length - 1].textContent.trim().length < 60) {
+      part.removeChild(part.lastChild);
+      moved--;
+    }
+    if (moved === items.length) return { rest: null };
+    const rest = list.cloneNode(false);
+    if (list.tagName === 'OL') rest.setAttribute('start', String((parseInt(list.getAttribute('start') || '1', 10) || 1) + moved));
+    items.slice(moved).forEach((li) => rest.appendChild(li.cloneNode(true)));
+    return { rest };
+  }
+
+  function sliceTextRange(src, start, end) {
+    const clone = src.cloneNode(true);
+    const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    let pos = 0;
+    nodes.forEach((tn) => {
+      const len = tn.data.length;
+      const a = Math.max(start, pos);
+      const b = Math.min(end, pos + len);
+      if (b <= a) tn.parentNode.removeChild(tn);
+      else tn.data = tn.data.slice(a - pos, b - pos);
+      pos += len;
+    });
+    clone.querySelectorAll('strong,b,em,i,u,mark,span,a,code').forEach((el) => {
+      if (!el.textContent) el.remove();
+    });
+    return clone;
+  }
+
+  function splitParagraph(p, body, limit) {
+    const full = p.textContent || '';
+    if (full.length < 120) return null;
+    // candidate break points = whitespace boundaries (Thai text separates phrases with spaces)
+    const breaks = [];
+    for (let i = 1; i < full.length; i++) if (/\s/.test(full[i])) breaks.push(i);
+    if (breaks.length < 4) return null;
+    let lo = 0;
+    let hi = breaks.length - 1;
+    let best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const part = sliceTextRange(p, 0, breaks[mid]);
+      body.appendChild(part);
+      const ok = !overflows(body, limit);
+      body.removeChild(part);
+      if (ok) { best = mid; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    if (best < 0) return null;
+    const cut = breaks[best];
+    const lineH = parseFloat(getComputedStyle(body).lineHeight) || 20;
+    const head = sliceTextRange(p, 0, cut);
+    const tail = sliceTextRange(p, cut, full.length);
+    body.appendChild(head);
+    // widow/orphan control: need >= 2 lines on this page and a meaningful remainder
+    if (head.offsetHeight < lineH * 1.9 || (full.length - cut) < 40) { body.removeChild(head); return null; }
+    tail.classList.add('a4-cont');
+    if (tail.firstChild && tail.firstChild.nodeType === 3) tail.firstChild.data = tail.firstChild.data.replace(/^\s+/, '');
+    return { rest: tail };
+  }
+
+  function trySplit(el, body, limit, force = false) {
+    if (el.tagName === 'TABLE') return splitRows(el, body, limit, force);
+    if (el.tagName === 'UL' || el.tagName === 'OL') return splitListItems(el, body, limit, force);
+    if (el.tagName === 'P' || el.tagName === 'BLOCKQUOTE') return splitParagraph(el, body, limit);
+    return null;
+  }
+
+  function paginateHtml(html, host, orient) {
+    host.innerHTML = '';
+    const src = document.createElement('div');
+    src.innerHTML = html || '<p><br></p>';
+    const queue = flattenBlocks(src);
+    const pages = [createSheet(host, orient)];
+    let page = pages[0];
+    const limit = page.body.clientHeight;
+    if (!limit) return 0;
+    const minSpace = mmToPx(PAGE_BREAK_MIN_SPACE_MM);
+    const newPage = () => { page = createSheet(host, orient); pages.push(page); };
+    let guard = 0;
+
+    while (queue.length && guard++ < 5000) {
+      const node = queue.shift();
+      if (node.classList?.contains('a4-page-break')) {
+        if (page.body.childNodes.length) newPage();
+        continue;
+      }
+      // Never start a fresh page with a stray horizontal divider
+      if (node.tagName === 'HR' && !page.body.childNodes.length) continue;
+      const el = node.cloneNode(true);
+      page.body.appendChild(el);
+      if (!overflows(page.body, limit)) continue;
+      page.body.removeChild(el);
+
+      // 1) Split long tables / lists / paragraphs across the page boundary when enough space remains
+      if (page.body.childNodes.length && (limit - page.body.scrollHeight) > minSpace) {
+        const sp = trySplit(el, page.body, limit, false);
+        if (sp) { if (sp.rest) { newPage(); queue.unshift(sp.rest); } continue; }
+      }
+
+      // 2) Keep headings / lead-in lines together with the block that follows them
+      const carry = [];
+      while (page.body.children.length > 1 && isKeepWithNext(page.body.lastElementChild)) {
+        carry.unshift(page.body.lastElementChild);
+        page.body.removeChild(page.body.lastElementChild);
+      }
+      if (page.body.childNodes.length) newPage();
+      carry.forEach((c) => page.body.appendChild(c));
+      page.body.appendChild(el);
+
+      // 3) Block taller than a full page: force-split on the fresh page, otherwise let the sheet grow
+      if (overflows(page.body, limit)) {
+        page.body.removeChild(el);
+        const sp2 = trySplit(el, page.body, limit, true);
+        if (sp2) { if (sp2.rest) { newPage(); queue.unshift(sp2.rest); } continue; }
+        page.body.appendChild(el);
+        page.sheet.classList.add('overflow');
+      }
+    }
+
+    // Clean up any trailing <hr> dividers sitting alone at the bottom of a page
+    pages.forEach((p) => {
+      while (p.body.lastElementChild && p.body.lastElementChild.tagName === 'HR') {
+        p.body.lastElementChild.remove();
+      }
+    });
+
+    const total = pages.length;
+    pages.forEach((p, i) => { p.foot.textContent = `หน้า ${i + 1} / ${total}`; });
+    return total;
+  }
+
+  function fitPagesToStage() {
+    const wrap = $('a4-pages');
+    const scaler = $('a4-pages-scaler');
+    if (!wrap || !scaler || wrap.classList.contains('hidden')) return;
+    scaler.style.transform = '';
+    wrap.style.height = '';
+    wrap.style.width = '';
+    const sheetW = scaler.firstElementChild?.offsetWidth || 0;
+    if (!sheetW) return;
+    const avail = Math.max(240, ($('a4-stage')?.clientWidth || window.innerWidth) - 24);
+    const s = Math.min(1, avail / sheetW);
+    if (s < 1) {
+      scaler.style.transform = `scale(${s})`;
+      wrap.style.width = `${Math.floor(sheetW * s)}px`;
+      wrap.style.height = `${Math.ceil(scaler.offsetHeight * s)}px`;
+    }
+  }
+
+  function renderPageView(attempt = 0) {
+    const scaler = $('a4-pages-scaler');
+    if (!scaler || !state.pageView) return 0;
+    const orient = state.currentDoc?.page_orientation === 'landscape' ? 'landscape' : 'portrait';
+    scaler.style.transform = '';
+    const n = paginateHtml($('a4-editor').innerHTML, scaler, orient);
+    if (!n) {
+      if (attempt < 20) setTimeout(() => renderPageView(attempt + 1), 150); // editor page not visible yet
+      return 0;
+    }
+    fitPagesToStage();
+    const pc = $('editor-page-count');
+    if (pc) pc.textContent = `${n} หน้า A4`;
+    return n;
+  }
+
+  let pageRenderTimer = null;
+  function schedulePageRender() {
+    if (!state.pageView) return;
+    clearTimeout(pageRenderTimer);
+    pageRenderTimer = setTimeout(() => renderPageView(), 250);
+  }
+
+  function setPageView(on) {
+    state.pageView = Boolean(on);
+    try { localStorage.setItem('sarup_page_view', state.pageView ? '1' : '0'); } catch (_) { /* ignore */ }
+    $('a4-paper')?.classList.toggle('hidden', state.pageView);
+    $('a4-pages')?.classList.toggle('hidden', !state.pageView);
+    const btn = $('btn-page-view');
+    if (btn) {
+      btn.textContent = state.pageView ? 'แก้ไขเอกสาร' : 'มุมมองหน้า A4';
+      btn.classList.toggle('active', state.pageView);
+      btn.title = state.pageView ? 'กลับไปโหมดแก้ไขเนื้อหา' : 'ดูตัวอย่างแบ่งหน้ากระดาษ A4 แบบ Word';
+    }
+    if (state.pageView) renderPageView();
+    else updateEditorStats();
   }
 
   function loadDocIntoEditor(doc) {
@@ -1102,6 +1538,7 @@
     updateEditorStats();
     hideAiPreview();
     renderSourceDrawer();
+    if (state.pageView) renderPageView();
   }
 
   function createBlankEditorDoc() {
@@ -1619,11 +2056,25 @@
     if (kind === 'pdf') {
       const prevTitle = document.title;
       document.title = ($('editor-doc-title').value || 'Sarup-AI-Document').trim();
-      showIsland('กำลังเปิดหน้าพิมพ์ / บันทึกเป็น PDF (A4 Prompt)...', 'info', 2200);
-      setTimeout(() => {
-        window.print();
+      showIsland('กำลังเปิดหน้าพิมพ์ / บันทึกเป็น PDF (แบ่งหน้า A4 ตรงตามตัวอย่าง)...', 'info', 2200);
+      // Print exactly the paginated Word-like sheets (WYSIWYG): sheets carry their own 20mm margins
+      const wasPageView = state.pageView;
+      if (!wasPageView) setPageView(true);
+      else renderPageView();
+      const orient = state.currentDoc?.page_orientation === 'landscape' ? 'landscape' : 'portrait';
+      const styleEl = $('dynamic-print-page-style');
+      const prevCss = styleEl ? styleEl.textContent : '';
+      if (styleEl) styleEl.textContent = `@page { size: A4 ${orient}; margin: 0; }`;
+      document.body.classList.add('print-sheets');
+      const restore = () => {
+        document.body.classList.remove('print-sheets');
+        if (styleEl) styleEl.textContent = prevCss;
         document.title = prevTitle;
-      }, 120);
+        if (!wasPageView) setPageView(false);
+        window.removeEventListener('afterprint', restore);
+      };
+      window.addEventListener('afterprint', restore);
+      setTimeout(() => window.print(), 200);
       return;
     }
 
@@ -2455,6 +2906,17 @@
     });
     $('btn-insert-table')?.addEventListener('click', insertTable3x3);
     $('btn-insert-hr')?.addEventListener('click', insertDivider);
+    $('btn-page-view')?.addEventListener('click', () => setPageView(!state.pageView));
+    $('a4-pages')?.addEventListener('dblclick', () => setPageView(false));
+    document.querySelector('.editor-toolbar')?.addEventListener('mousedown', (e) => {
+      const b = e.target.closest('button');
+      if (state.pageView && b && b.id !== 'btn-page-view' && b.id !== 'btn-toggle-orientation' && b.id !== 'btn-focus-mode') {
+        setPageView(false);
+      }
+    }, true);
+    window.addEventListener('resize', () => { if (state.pageView) fitPagesToStage(); });
+    try { state.pageView = localStorage.getItem('sarup_page_view') !== '0'; } catch (_) { state.pageView = true; }
+    setPageView(state.pageView);
     $('btn-toggle-highlight')?.addEventListener('mousedown', (e) => e.preventDefault());
     $('btn-toggle-highlight')?.addEventListener('click', toggleHighlightSelection);
     $('btn-insert-pagebreak')?.addEventListener('click', insertPageBreak);

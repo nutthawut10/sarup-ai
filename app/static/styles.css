@@ -2870,6 +2870,103 @@ table.corp-table td {
   font-weight: 600;
 }
 
+/* ==================== WORD-LIKE A4 PAGE VIEW (v4.3) ==================== */
+.a4-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 0 0 auto;
+  cursor: default;
+}
+
+.a4-pages.hidden { display: none !important; }
+
+.a4-pages-scaler {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  width: max-content;
+  transform-origin: top left;
+}
+
+.a4-sheet {
+  position: relative;
+  width: 210mm;
+  height: 297mm;
+  box-sizing: border-box;
+  padding: 20mm;
+  background: #FFFFFF;
+  color: #18181B;
+  border: 1px solid #E4E4E7;
+  border-radius: 2px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 6px 18px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+}
+
+.a4-sheet.landscape { width: 297mm; height: 210mm; }
+.a4-sheet.overflow { height: auto; min-height: 297mm; }
+.a4-sheet.landscape.overflow { min-height: 210mm; }
+
+.a4-sheet-body.a4-editor {
+  height: 100%;
+  min-height: 0 !important;
+  display: flow-root;
+  overflow: visible;
+  color: #18181B !important;
+  outline: none;
+}
+
+.a4-sheet.overflow .a4-sheet-body { height: auto; }
+.a4-sheet-body > :first-child { margin-top: 0 !important; }
+.a4-sheet-body .a4-cont { text-indent: 0 !important; }
+.a4-sheet-body .a4-cont-li { list-style: none; }
+
+.a4-sheet-footer {
+  position: absolute;
+  left: 20mm;
+  right: 20mm;
+  bottom: 8mm;
+  text-align: center;
+  font-size: 8.5pt;
+  color: #71717A;
+  font-family: var(--font-sans);
+  letter-spacing: 0.02em;
+}
+
+.tb-pageview-btn.active {
+  background: var(--text-primary);
+  color: var(--bg-surface, #FFFFFF) !important;
+  border-color: var(--text-primary) !important;
+}
+
+@media print {
+  body.print-sheets #a4-paper { display: none !important; }
+  body.print-sheets #a4-pages {
+    display: block !important;
+    width: auto !important;
+    height: auto !important;
+  }
+  body.print-sheets .a4-pages-scaler {
+    display: block !important;
+    transform: none !important;
+    width: auto !important;
+  }
+  body.print-sheets .a4-sheet {
+    margin: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    height: 296.6mm;
+    break-after: page;
+    page-break-after: always;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body.print-sheets .a4-sheet.landscape { height: 209.6mm; }
+  body.print-sheets .a4-sheet:last-child { break-after: auto; page-break-after: auto; }
+  body.print-sheets .a4-sheet.overflow { height: auto; }
+}
+
 /* ==================== MULTI-PAGE A4 WORKSPACE & PRINT PAGINATION ==================== */
 .a4-paper.portrait {
   background-image: repeating-linear-gradient(
