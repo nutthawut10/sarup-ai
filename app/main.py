@@ -31,6 +31,7 @@ from app.ai_client import (
     extract_text_from_url,
     extract_title_from_html,
     fetch_verified_web_enrichment,
+    polish_transcript,
     append_web_reference_box,
     get_effective_ai_config,
     html_to_docx_bytes,
@@ -2657,6 +2658,29 @@ async def _run_bg_transcribe_job(
             step_detail=f"กำลังส่งไฟล์ {filename} ไปถอดเสียงผ่าน ai.nutthawut.dev (Colab GPU)...",
         )
         result = await transcribe_audio_path_async(file_path, filename, language=language, job_id=job_id, progress_cb=_cb)
+        if job_id in _CANCELLED_JOBS:
+            return
+        # AI proofreading pass: fix clearly misheard words from context, mark unclear parts with (?)
+        raw_transcript = result.get("transcript") or ""
+        if raw_transcript.strip():
+            _update_bg_job(
+                job_id, status="running", step_index=2, progress_pct=82,
+                step_detail="AI กำลังตรวจแก้คำที่ถอดเสียงผิดจากบริบท (คงเวลา [MM:SS] เดิม)...",
+                result={"transcript_preview": raw_transcript[:4000], "transcript_length": len(raw_transcript)},
+            )
+
+            def _pcb(msg: str, frac: float) -> None:
+                if job_id not in _CANCELLED_JOBS:
+                    _update_bg_job(job_id, status="running", step_index=2, progress_pct=int(82 + 15 * frac), step_detail=msg)
+
+            try:
+                pol = await polish_transcript(raw_transcript, progress_cb=_pcb)
+                if pol.get("polished"):
+                    result["transcript_raw"] = raw_transcript
+                    result["transcript"] = pol["transcript"]
+                    result["polish"] = {"blocks": pol["blocks"], "fixed_blocks": pol["fixed_blocks"]}
+            except Exception:
+                pass
         if job_id in _CANCELLED_JOBS:
             return
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)

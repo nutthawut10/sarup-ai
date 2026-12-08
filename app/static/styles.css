@@ -2921,6 +2921,52 @@ table.corp-table td {
 .a4-sheet-body .a4-cont { text-indent: 0 !important; }
 .a4-sheet-body .a4-cont-li { list-style: none; }
 
+/* Editable page view: the sheet being edited may grow temporarily; it re-flows when focus leaves */
+.a4-sheet-body[contenteditable="true"] { cursor: text; }
+.a4-sheet-body:focus { outline: none; }
+.a4-sheet:focus-within {
+  height: auto;
+  min-height: 297mm;
+  overflow: visible;
+  box-shadow: 0 0 0 2px rgba(0, 122, 94, 0.35), 0 6px 18px rgba(0, 0, 0, 0.08);
+}
+.a4-sheet.landscape:focus-within { min-height: 210mm; }
+.a4-sheet:focus-within .a4-sheet-body { height: auto; min-height: 257mm !important; }
+.a4-sheet.landscape:focus-within .a4-sheet-body { min-height: 170mm !important; }
+
+/* AI uncertainty markers ("needs human review") */
+.a4-editor .unsure,
+.share-paper .unsure {
+  background: #FFEDD5;
+  color: #9A3412;
+  border-bottom: 1.5px dashed #F97316;
+  border-radius: 2px;
+  padding: 0 2px;
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
+}
+.a4-editor .unsure::after,
+.share-paper .unsure::after {
+  content: " (?)";
+  font-size: 0.78em;
+  font-weight: 700;
+  color: #EA580C;
+}
+.corp-review-box {
+  border: 1px solid #FDBA74;
+  border-left: 4px solid #F97316;
+  background: #FFF7ED;
+  border-radius: 6px;
+  padding: 10px 14px;
+  margin: 16px 0;
+  color: #431407;
+  break-inside: avoid;
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
+}
+.corp-review-box > strong:first-child { display: block; color: #9A3412; margin-bottom: 6px; }
+.corp-review-box ul { margin: 4px 0 0; padding-left: 20px; }
+
 .a4-sheet-footer {
   position: absolute;
   left: 20mm;

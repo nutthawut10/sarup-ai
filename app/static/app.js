@@ -1044,10 +1044,13 @@
         custom_prompt: customPrompt || undefined,
       };
     } else if (source === 'audio') {
-      if (state.isRecording && state.recognition) {
-        state.recognition.stop();
+      if (state.isRecording) {
+        stopVoiceRecording();
+        showIsland('กำลังหยุดอัดเสียงและถอดเสียงด้วย Whisper — กดสรุปอีกครั้งเมื่อถอดเสียงเสร็จ', 'info', 4500);
+        return;
       }
-      const transcript = ($('sum-audio-transcript').value || '').trim();
+      // Drop the live Web-Speech draft marker line if the Whisper result has not replaced it yet
+      const transcript = ($('sum-audio-transcript').value || '').replace(/^\[ร่างสด[^\]]*\]\s*/, '').trim();
       if (state.reusedAudioUpload && !state.selectedAudioFile && !transcript) {
         loadingLabel = 'กำลังส่งไฟล์เสียงเดิมไปถอดเสียงและสรุปด้วย AI...';
         const lang = $('audio-transcribe-lang').value || 'th';
@@ -1244,6 +1247,8 @@
     sheet.className = `a4-sheet ${orient}`;
     const body = document.createElement('div');
     body.className = 'a4-sheet-body a4-editor';
+    body.contentEditable = 'true';
+    body.spellcheck = true;
     const foot = document.createElement('div');
     foot.className = 'a4-sheet-footer';
     sheet.append(body, foot);
@@ -1356,9 +1361,18 @@
   function splitParagraph(p, body, limit) {
     const full = p.textContent || '';
     if (full.length < 120) return null;
-    // candidate break points = whitespace boundaries (Thai text separates phrases with spaces)
+    // candidate break points: word boundaries (Intl.Segmenter handles Thai text without spaces), else whitespace
     const breaks = [];
-    for (let i = 1; i < full.length; i++) if (/\s/.test(full[i])) breaks.push(i);
+    if (window.Intl && Intl.Segmenter) {
+      try {
+        const seg = new Intl.Segmenter('th', { granularity: 'word' });
+        for (const s of seg.segment(full)) if (s.index > 0) breaks.push(s.index);
+      } catch (_) { /* fall back below */ }
+    }
+    if (breaks.length < 4) {
+      breaks.length = 0;
+      for (let i = 1; i < full.length; i++) if (/\s/.test(full[i])) breaks.push(i);
+    }
     if (breaks.length < 4) return null;
     let lo = 0;
     let hi = breaks.length - 1;
@@ -1385,10 +1399,111 @@
   }
 
   function trySplit(el, body, limit, force = false) {
-    if (el.tagName === 'TABLE') return splitRows(el, body, limit, force);
-    if (el.tagName === 'UL' || el.tagName === 'OL') return splitListItems(el, body, limit, force);
-    if (el.tagName === 'P' || el.tagName === 'BLOCKQUOTE') return splitParagraph(el, body, limit);
-    return null;
+    state.splitSeq = (state.splitSeq || 0) + 1;
+    const sid = el.dataset?.split || `s${state.splitSeq}`;
+    let sp = null;
+    if (el.tagName === 'TABLE') sp = splitRows(el, body, limit, force);
+    else if (el.tagName === 'UL' || el.tagName === 'OL') sp = splitListItems(el, body, limit, force);
+    else if (el.tagName === 'P' || el.tagName === 'BLOCKQUOTE') sp = splitParagraph(el, body, limit);
+    if (sp && sp.rest) {
+      // Tag both fragments so edits made in page view can be merged back into one block
+      const part = body.lastElementChild;
+      if (part) part.dataset.split = sid;
+      sp.rest.dataset.split = sid;
+    }
+    return sp;
+  }
+
+  function mergeFragment(a, b) {
+    if (a.tagName === 'TABLE') {
+      const tbA = a.tBodies[0] || a.appendChild(document.createElement('tbody'));
+      Array.from(b.tBodies[0]?.rows || []).forEach((r) => tbA.appendChild(r));
+      return;
+    }
+    if (a.tagName === 'UL' || a.tagName === 'OL') {
+      Array.from(b.children).forEach((li, idx) => {
+        if (idx === 0 && li.classList.contains('a4-cont-li')) {
+          const lastLi = a.lastElementChild;
+          const nested = li.firstElementChild;
+          const target = lastLi && nested && Array.from(lastLi.children).find((c) => c.tagName === nested.tagName);
+          if (target) { Array.from(nested.children).forEach((x) => target.appendChild(x)); return; }
+          if (lastLi && nested) { lastLi.appendChild(nested); return; }
+        }
+        a.appendChild(li);
+      });
+      return;
+    }
+    a.appendChild(document.createTextNode(' '));
+    while (b.firstChild) a.appendChild(b.firstChild);
+  }
+
+  function collectPagesHtml() {
+    const out = document.createElement('div');
+    document.querySelectorAll('#a4-pages-scaler .a4-sheet').forEach((sheet, pi) => {
+      if (pi > 0 && sheet.dataset.forcedBreak === '1') {
+        const br = document.createElement('div');
+        br.className = 'a4-page-break';
+        br.setAttribute('contenteditable', 'false');
+        br.innerHTML = '<span>ขึ้นหน้า A4 ใหม่</span>';
+        out.appendChild(br);
+      }
+      const body = sheet.querySelector('.a4-sheet-body');
+      Array.from(body?.childNodes || []).forEach((n) => {
+        const node = n.cloneNode(true);
+        const sid = node.nodeType === 1 ? node.dataset?.split : null;
+        const last = out.lastElementChild;
+        if (sid && last && last.dataset?.split === sid && last.tagName === node.tagName) {
+          mergeFragment(last, node);
+          return;
+        }
+        out.appendChild(node);
+      });
+    });
+    out.querySelectorAll('[data-split]').forEach((e) => e.removeAttribute('data-split'));
+    out.querySelectorAll('.a4-cont, .a4-cont-li').forEach((e) => {
+      e.classList.remove('a4-cont', 'a4-cont-li');
+      if (!e.className) e.removeAttribute('class');
+    });
+    return out.innerHTML;
+  }
+
+  function syncPagesToEditor() {
+    if (!state.pageView) return;
+    const scaler = $('a4-pages-scaler');
+    if (!scaler || !scaler.querySelector('.a4-sheet-body')) return;
+    const html = collectPagesHtml();
+    const editor = $('a4-editor');
+    if (!editor || editor.innerHTML === html) return;
+    editor.innerHTML = html;
+    state.suppressPageRender = true;
+    try { markDocDirty(); } finally { state.suppressPageRender = false; }
+  }
+
+  function getActiveEditableRoot() {
+    if (state.pageView) {
+      const sel = window.getSelection();
+      const node = sel && sel.rangeCount ? sel.anchorNode : null;
+      const el = node ? (node.nodeType === 1 ? node : node.parentElement) : null;
+      const body = el?.closest?.('.a4-sheet-body');
+      if (body) return body;
+      return $('a4-pages-scaler')?.querySelector('.a4-sheet-body') || $('a4-editor');
+    }
+    return $('a4-editor');
+  }
+
+  function focusActiveEditable() {
+    const root = getActiveEditableRoot();
+    if (!root) return;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && root.contains(sel.anchorNode)) return; // caret already inside
+    root.focus();
+    if (state.pageView && sel) {
+      const r = document.createRange();
+      r.selectNodeContents(root);
+      r.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    }
   }
 
   function paginateHtml(html, host, orient) {
@@ -1408,6 +1523,7 @@
       const node = queue.shift();
       if (node.classList?.contains('a4-page-break')) {
         if (page.body.childNodes.length) newPage();
+        if (pages.length > 1) page.sheet.dataset.forcedBreak = '1';
         continue;
       }
       // Never start a fresh page with a stray horizontal divider
@@ -1491,21 +1607,28 @@
 
   let pageRenderTimer = null;
   function schedulePageRender() {
-    if (!state.pageView) return;
+    if (!state.pageView || state.suppressPageRender) return;
+    // While the user is typing inside a sheet, only sync the model; re-flow happens on blur
+    if ($('a4-pages')?.contains(document.activeElement)) {
+      clearTimeout(state.pageSyncTimer);
+      state.pageSyncTimer = setTimeout(syncPagesToEditor, 300);
+      return;
+    }
     clearTimeout(pageRenderTimer);
     pageRenderTimer = setTimeout(() => renderPageView(), 250);
   }
 
   function setPageView(on) {
+    if (state.pageView && !on) syncPagesToEditor();
     state.pageView = Boolean(on);
     try { localStorage.setItem('sarup_page_view', state.pageView ? '1' : '0'); } catch (_) { /* ignore */ }
     $('a4-paper')?.classList.toggle('hidden', state.pageView);
     $('a4-pages')?.classList.toggle('hidden', !state.pageView);
     const btn = $('btn-page-view');
     if (btn) {
-      btn.textContent = state.pageView ? 'แก้ไขเอกสาร' : 'มุมมองหน้า A4';
+      btn.textContent = state.pageView ? 'โหมดต่อเนื่อง' : 'มุมมองหน้า A4';
       btn.classList.toggle('active', state.pageView);
-      btn.title = state.pageView ? 'กลับไปโหมดแก้ไขเนื้อหา' : 'ดูตัวอย่างแบ่งหน้ากระดาษ A4 แบบ Word';
+      btn.title = state.pageView ? 'สลับเป็นหน้าแก้ไขแบบต่อเนื่อง (ไม่แบ่งหน้า)' : 'แก้ไขบนหน้ากระดาษ A4 แบบ Word';
     }
     if (state.pageView) renderPageView();
     else updateEditorStats();
@@ -1575,6 +1698,7 @@
 
   async function saveCurrentDocument(createVersion = false, silent = false) {
     if (state.isSaving || !state.user) return null;
+    if (state.pageView) syncPagesToEditor();
     const title = ($('editor-doc-title').value || '').trim() || 'เอกสารไม่มีชื่อ';
     const contentHtml = $('a4-editor').innerHTML;
     const contentText = stripHtml(contentHtml);
@@ -1785,8 +1909,7 @@
 
   /* Rich Editor Formatting */
   function execEditorCmd(cmd, val = null) {
-    const editor = $('a4-editor');
-    editor.focus();
+    focusActiveEditable();
     if (cmd === 'formatBlock' && val) {
       document.execCommand('formatBlock', false, `<${val}>`);
     } else {
@@ -1807,21 +1930,20 @@
         </tbody>
       </table><p><br></p>
     `;
-    $('a4-editor').focus();
+    focusActiveEditable();
     document.execCommand('insertHTML', false, html);
     markDocDirty();
   }
 
   function insertDivider() {
-    $('a4-editor').focus();
+    focusActiveEditable();
     document.execCommand('insertHTML', false, '<hr /><p><br></p>');
     markDocDirty();
   }
 
   function insertPageBreak() {
-    const editor = $('a4-editor');
-    if (!editor) return;
-    editor.focus();
+    if (!$('a4-editor')) return;
+    focusActiveEditable();
     document.execCommand(
       'insertHTML',
       false,
@@ -1832,9 +1954,9 @@
   }
 
   function toggleHighlightSelection() {
-    const editor = $('a4-editor');
+    const editor = getActiveEditableRoot();
     if (!editor) return;
-    editor.focus();
+    focusActiveEditable();
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
       showToast('กรุณาคลุมข้อความที่ต้องการไฮไลต์ก่อน', 'info');
@@ -1842,6 +1964,17 @@
     }
     const range = sel.getRangeAt(0);
     if (!editor.contains(range.commonAncestorContainer)) return;
+    // Double/triple-click often overshoots into the next paragraph: clamp the range to the starting block
+    const BLOCK_SEL = 'p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote,.a4-sheet-body,.a4-editor';
+    const startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+    const startBlock = startEl?.closest(BLOCK_SEL);
+    if (startBlock && !startBlock.contains(range.endContainer)) {
+      const tw = document.createTreeWalker(startBlock, NodeFilter.SHOW_TEXT);
+      let lastText = null;
+      while (tw.nextNode()) lastText = tw.currentNode;
+      if (lastText) range.setEnd(lastText, lastText.data.length);
+    }
+    if (range.collapsed) return;
     // If already inside a <mark>, unwrap it
     const parentMark = range.commonAncestorContainer.nodeType === 1
       ? range.commonAncestorContainer.closest?.('mark')
@@ -1856,8 +1989,14 @@
       try {
         range.surroundContents(mark);
       } catch (_) {
-        document.execCommand('insertHTML', false, `<mark class="hl">${sel.toString()}</mark>`);
+        // Selection crosses inline tags inside one block: wrap the extracted fragment (never re-insert as text)
+        mark.appendChild(range.extractContents());
+        range.insertNode(mark);
       }
+      sel.removeAllRanges();
+      const nr = document.createRange();
+      nr.selectNodeContents(mark);
+      sel.addRange(nr);
     }
     markDocDirty();
   }
@@ -2051,6 +2190,70 @@
   }
 
   /* Exports */
+  function buildInlineStyledHtml() {
+    // Google Docs keeps inline styles on paste, but ignores our CSS classes — inline the key looks
+    if (state.pageView) syncPagesToEditor();
+    const root = document.createElement('div');
+    root.innerHTML = $('a4-editor').innerHTML;
+    root.querySelectorAll('[contenteditable]').forEach((e) => e.removeAttribute('contenteditable'));
+    root.querySelectorAll('.a4-page-break').forEach((e) => {
+      const br = document.createElement('div');
+      br.style.cssText = 'page-break-before:always;break-before:page;';
+      e.replaceWith(br);
+    });
+    root.querySelectorAll('mark').forEach((m) => {
+      const bg = m.classList.contains('hl-green') ? '#BBF7D0' : m.classList.contains('hl-blue') ? '#BAE6FD' : '#FEF08A';
+      m.style.backgroundColor = bg;
+    });
+    root.querySelectorAll('.unsure').forEach((s) => {
+      s.style.cssText = 'background-color:#FFEDD5;color:#9A3412;text-decoration:underline dotted;';
+      s.appendChild(document.createTextNode(' (?)'));
+    });
+    root.querySelectorAll('table').forEach((t) => {
+      t.style.cssText = 'border-collapse:collapse;width:100%;';
+      t.querySelectorAll('th,td').forEach((c) => {
+        c.style.border = '1px solid #94A3B8';
+        c.style.padding = '5px 8px';
+        c.style.verticalAlign = 'top';
+      });
+      t.querySelectorAll('th').forEach((c) => { c.style.backgroundColor = '#D6EEF8'; c.style.fontWeight = '700'; });
+    });
+    root.querySelectorAll('.corp-exec-box, .corp-review-box, .corp-web-ref').forEach((b) => {
+      b.style.cssText = `border:1px solid ${b.classList.contains('corp-review-box') ? '#FDBA74' : '#A7F3D0'};background:${b.classList.contains('corp-review-box') ? '#FFF7ED' : '#F0FDF4'};padding:10px 14px;margin:10px 0;`;
+    });
+    root.querySelectorAll('.corp-kpi-card').forEach((k) => { k.style.cssText = 'display:inline-block;border:1px solid #CBD5E1;padding:8px 12px;margin:4px;'; });
+    root.querySelectorAll('.corp-subject-banner').forEach((b) => { b.style.cssText = 'background:#D6EEF8;text-align:center;font-weight:700;padding:6px;'; });
+    return root.innerHTML;
+  }
+
+  async function exportToGoogleDocs() {
+    $('export-dropdown')?.classList.add('hidden');
+    // Open the new Google Doc synchronously (inside the click gesture) to avoid popup blockers
+    const win = window.open('https://docs.new', '_blank');
+    const html = buildInlineStyledHtml();
+    const title = ($('editor-doc-title').value || 'Sarup AI Document').trim();
+    const fullHtml = `<html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body style="font-family:Prompt,Sarabun,sans-serif;font-size:11pt;">${html}</body></html>`;
+    const plain = stripHtml(html);
+    try {
+      if (window.ClipboardItem && navigator.clipboard?.write) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            'text/html': new Blob([fullHtml], { type: 'text/html' }),
+            'text/plain': new Blob([plain], { type: 'text/plain' }),
+          }),
+        ]);
+      } else {
+        throw new Error('clipboard-unsupported');
+      }
+      showIsland('คัดลอกเอกสารพร้อมรูปแบบแล้ว — กด Ctrl+V (หรือกดค้าง > วาง) ใน Google Docs ที่เปิดขึ้น', 'success', 7000);
+      if (!win) showIsland('คัดลอกแล้ว — เบราว์เซอร์บล็อกหน้าต่างใหม่ กรุณาเปิด docs.new แล้ววาง (Ctrl+V)', 'info', 7000);
+    } catch (_) {
+      // Fallback: download .docx — Google Docs opens Word files directly (Drive > Upload > Open with Google Docs)
+      if (win) win.close();
+      showIsland('คัดลอกอัตโนมัติไม่ได้ — กำลังดาวน์โหลด .docx ให้อัปโหลดเข้า Google Drive แล้วเปิดด้วย Google Docs', 'info', 7000);
+      await exportDocument('docx');
+    }
+  }
   async function exportDocument(kind) {
     $('export-dropdown').classList.add('hidden');
     if (kind === 'pdf') {
@@ -2907,11 +3110,25 @@
     $('btn-insert-table')?.addEventListener('click', insertTable3x3);
     $('btn-insert-hr')?.addEventListener('click', insertDivider);
     $('btn-page-view')?.addEventListener('click', () => setPageView(!state.pageView));
-    $('a4-pages')?.addEventListener('dblclick', () => setPageView(false));
+    // Editable page view: typing directly on A4 sheets syncs to the document; re-flow when leaving the pages
+    $('a4-pages')?.addEventListener('input', () => {
+      clearTimeout(state.pageSyncTimer);
+      state.pageSyncTimer = setTimeout(syncPagesToEditor, 350);
+    });
+    $('a4-pages')?.addEventListener('focusout', (e) => {
+      const pages = $('a4-pages');
+      if (pages && e.relatedTarget && pages.contains(e.relatedTarget)) return;
+      setTimeout(() => {
+        if (pages && pages.contains(document.activeElement)) return;
+        syncPagesToEditor();
+        renderPageView();
+      }, 120);
+    });
     document.querySelector('.editor-toolbar')?.addEventListener('mousedown', (e) => {
       const b = e.target.closest('button');
+      // Keep the caret inside the A4 sheet while using toolbar buttons in page view
       if (state.pageView && b && b.id !== 'btn-page-view' && b.id !== 'btn-toggle-orientation' && b.id !== 'btn-focus-mode') {
-        setPageView(false);
+        e.preventDefault();
       }
     }, true);
     window.addEventListener('resize', () => { if (state.pageView) fitPagesToStage(); });
@@ -3005,6 +3222,7 @@
     document.addEventListener('click', () => $('export-dropdown')?.classList.add('hidden'));
     $('btn-export-pdf')?.addEventListener('click', () => exportDocument('pdf'));
     $('btn-export-docx')?.addEventListener('click', () => exportDocument('docx'));
+    $('btn-export-gdocs')?.addEventListener('click', exportToGoogleDocs);
     $('btn-export-md')?.addEventListener('click', () => exportDocument('md'));
     $('btn-save-as-template')?.addEventListener('click', () => {
       $('export-dropdown').classList.add('hidden');

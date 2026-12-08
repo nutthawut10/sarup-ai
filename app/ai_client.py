@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import httpx
 from docx import Document as DocxDocument
 from docx.enum.section import WD_ORIENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX, WD_UNDERLINE
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls
@@ -42,8 +42,14 @@ HUMAN_WRITING_RULES = (
     "2. ห้ามใช้คำเปิดหรือคำสรุปแบบ AI สำเร็จรูป เช่น 'ในยุคปัจจุบัน', 'โดยสรุปแล้วสามารถกล่าวได้ว่า', "
     "'กล่าวโดยสรุป', 'จากข้อมูลข้างต้นสามารถสรุปได้ว่า', 'ทั้งนี้ทั้งนั้น', 'นับว่าเป็นสิ่งสำคัญอย่างยิ่ง'\n"
     "3. ห้ามใส่อีโมจิ (Emoji) พร่ำเพรื่อในเนื้อหาเอกสาร ใช้หัวข้อ เส้นคั่น (<hr>) ตัวหนา (<strong>) ขีดเส้นใต้ (<u>) และไฮไลต์ (<mark>) อย่างพอเหมาะแทน\n"
-    "4. **กฎเหล็กความแม่นยำ (Zero-Guessing):** รักษาข้อเท็จจริง ตัวเลข วันที่ จำนวนเงิน เปอร์เซ็นต์ ชื่อบุคคล ชื่อหน่วยงาน และมติที่ประชุมให้ตรงตามต้นฉบับทุกประการ "
-    "**หากประโยคหรือข้อมูลส่วนใดฟังไม่ชัด คลุมเครือ หรือไม่แน่ใจ 100% ให้ข้ามไปเลย ห้ามเดา ห้ามแต่งเติม และห้ามใส่ข้อความคาดเดาลงมาเด็ดขาด**"
+    "4. **กฎความแม่นยำ + บอกจุดที่ไม่มั่นใจ (Flag, Don't Guess):** รักษาข้อเท็จจริง ตัวเลข วันที่ จำนวนเงิน เปอร์เซ็นต์ ชื่อบุคคล ชื่อหน่วยงาน และมติที่ประชุมให้ตรงตามต้นฉบับทุกประการ ห้ามเดาหรือแต่งเติม "
+    "**หากส่วนใดที่สำคัญแต่ไม่มั่นใจ (เช่น ชื่อคน/ตัวเลข/ศัพท์เทคนิคที่ฟังไม่ชัด หรือตีความได้หลายแบบ) ให้ใส่ได้แต่ต้องครอบด้วย "
+    "<span class=\"unsure\" title=\"เหตุผลสั้นๆ\">...</span> เพื่อบอกผู้อ่านว่าควรตรวจสอบ** และสรุปรวมไว้ในกล่อง "
+    "<div class=\"corp-review-box\"><strong>ประเด็นที่ควรตรวจสอบ (AI ไม่มั่นใจ)</strong><ul><li>...พร้อมเหตุผล</li></ul></div> ท้ายเอกสาร "
+    "ส่วนที่เป็นเสียงรบกวน/คำที่ไม่มีความหมายเลยให้ตัดทิ้งได้ (ไม่ต้องฟลัก) และใช้การฟลักอย่างพอเหมาะ (เฉพาะที่สำคัญจริง)\n"
+    "5. **เขียนให้เหมือนคนที่นั่งอยู่ในห้องประชุมจดเอง:** เล่าตามลำดับที่คุย ใครเสนออะไร ใครแย้ง/เห็นด้วย สุดท้ายตกลงอะไร "
+    "ใช้สำนวนแบบเลขานุการจริง เช่น 'ที่ประชุมได้หารือกันถึง...', 'คุณ... ให้ความเห็นว่า...', 'อย่างไรก็ตาม มีข้อกังวลเรื่อง...', 'ท้ายที่สุดที่ประชุมเห็นชอบให้...' "
+    "สลับความยาวประโยค เชื่อมเหตุผลด้วยคำเชื่อม (เนื่องจาก / จึง / ทั้งนี้ / ในขณะที่) ไม่เขียนเป็น bullet สั้นๆ ติดกันทั้งเอกสาร และหลีกเลี่ยงคำซ้ำซากแบบ AI"
 )
 
 DETAIL_LEVEL_GUIDES: dict[str, str] = {
@@ -232,7 +238,7 @@ ASSIST_PROMPTS: dict[str, str] = {
 FREEFORM_DEEP_CONTEXT_RULES = (
     "โหมดสรุปอิสระละเอียดตามบริบทจริง (Context-Driven Multi-Page Deep Summary — ไม่จำกัดเพียง 1 หน้า A4):\n"
     "1. วิเคราะห์เนื้อหาที่พูดคุยหรือระบุอยู่จริงในต้นฉบับ แล้วออกแบบหัวข้อหลัก (<h1>, <h2>, <h3>) ให้สอดคล้องกับเรื่องจริงที่เกิดขึ้น **ไม่ต้องบีบให้จบใน 1 หน้า A4** — หากต้นฉบับยาวหรือมีหลายประเด็น จงเขียนให้ละเอียดครบถ้วน 2–8+ หน้า A4 ได้ตามธรรมชาติ\n"
-    "2. ห้ามยัดเยียดหัวข้อสำเร็จรูปที่ไม่เกี่ยวข้องกับต้นฉบับ และ**หากข้อมูลส่วนใดไม่แน่ใจหรือฟังไม่ชัด ให้ข้ามไปเลย ไม่ต้องใส่มา**\n"
+    "2. ห้ามยัดเยียดหัวข้อสำเร็จรูปที่ไม่เกี่ยวข้องกับต้นฉบับ และ**หากข้อมูลสำคัญส่วนใดไม่มั่นใจหรือฟังไม่ชัด ให้ครอบด้วย <span class=\"unsure\">...</span> และสรุปไว้ในกล่อง corp-review-box ท้ายเอกสาร**\n"
     "3. จัดรูปแบบให้อ่านง่ายเหมือนคนทำงานมืออาชีพสรุปจริง: แบ่งย่อหน้าเว้นบรรทัดชัดเจน คั่นส่วนสำคัญด้วย <hr> ใช้ <strong>ตัวหนา</strong> เน้นคำหลัก/ประเด็นหลัก ใช้ <u>ขีดเส้นใต้</u> เน้นกำหนดส่ง/มติ/ข้อผูกพันสำคัญ และใช้ <mark>ไฮไลต์</mark> เน้นตัวเลขหรือจุดชี้ขาดที่สำคัญที่สุด (พอเหมาะ 2–6 จุดต่อหน้า ไม่ไฮไลต์ทั้งย่อหน้า)\n"
     "4. สร้างตาราง (HTML Table) เฉพาะเมื่อต้นฉบับมีข้อมูลเชิงตัวเลข การเปรียบเทียบ หรือรายการงาน (Action Items) จริงเท่านั้น\n"
     "5. เขียนภาษาไทยให้คมชัด ลื่นไหล เป็นธรรมชาติ ห้ามเขียนคำขอโทษ ห้ามมีตัวอักษรภาษาจีน (CJK) และห้ามแต่งข้อเท็จจริงเพิ่ม"
@@ -584,7 +590,9 @@ PPG_CONTEXT_MEETING_RULES = (
     "3. **ความละเอียดและรองรับรายงานหลายหน้า A4 (Multi-Page Exhaustive Report — ไม่ยึดติด 1 หน้า):**\n"
     "   - **ห้ามบีบเนื้อหาให้จบใน 1 หน้า A4 เด็ดขาด** — หากต้นฉบับหรือการประชุมมีรายละเอียดมาก จงเขียนรายงานฉบับสมบูรณ์แบบ **หลายหน้า (2–8+ หน้า A4)** แยกหัวข้อ (<h2>1. ...</h2>, <h2>2. ...</h2>, ...) ตามลำดับและบริบทจริงที่พูดคุยอย่างละเอียดครบถ้วน\n"
     "   - **การจัดรูปแบบให้อ่านง่ายเหมือนคนสรุปจริง:** เว้นระยะย่อหน้าให้สบายตา ใช้เส้นคั่น <hr> แบ่งช่วงหัวข้อหลักใหญ่ ใช้ <strong>ตัวหนา</strong> เน้นคำหลักและชื่อผู้รับผิดชอบ ใช้ <u>ขีดเส้นใต้</u> เน้นมติที่ประชุม/กำหนดเวลาสำคัญ และใช้ <mark>ไฮไลต์สีเหลืองอ่อน</mark> (หรือ <mark class=\"hl-green\">ไฮไลต์เขียว</mark> สำหรับผลลัพธ์เชิงบวก) เน้นตัวเลขและข้อสรุปชี้ขาดอย่างมีระดับ (2–5 จุดต่อหน้า ไม่ไฮไลต์ทั้งประโยคยาว)\n"
-    "   - **กฎความแม่นยำเด็ดขาด:** ตรงไหนที่ไม่แน่ใจ ฟังไม่ชัด หรือต้นฉบับไม่ได้ระบุชัดเจน **ไม่ต้องใส่มาเลย** ห้ามเดา ห้ามแต่งเติม และห้ามเขียน '[ไม่ชัดเจน]' รกเอกสาร\n"
+    "   - **กฎความแม่นยำ:** ห้ามเดา ห้ามแต่งเติม จุดสำคัญที่ไม่มั่นใจ (ชื่อ/ตัวเลข/กำหนดเวลา/ศัพท์เทคนิคที่ฟังไม่ชัด) ให้ครอบด้วย <span class=\"unsure\" title=\"เหตุผล\">...</span> "
+    "และรวบรวมไว้ใน <div class=\"corp-review-box\"><strong>ประเด็นที่ควรตรวจสอบ (AI ไม่มั่นใจ)</strong><ul>...</ul></div> ก่อนตาราง Action Items/ท้ายเอกสาร "
+    "(ถ้าไม่มีจุดไม่มั่นใจก็ไม่ต้องใส่กล่องนี้) ส่วนเสียงรบกวน/คำไร้ความหมายให้ตัดทิ้งได้\n"
     "   - ห้ามใช้อีโมจิ ห้ามใช้สำนวนแชทบอท (ไม่ต้องสร้างหัวกระดาษโลโก้หรือบล็อกลายเซ็นเอง ระบบจะประกอบหัวกระดาษ PPG และบล็อกลงนามให้อัตโนมัติ)\n"
     "4. ส่งคืนเป็น HTML สะอาดเท่านั้น (ไม่ใส่ <html>, <head>, <body> และไม่ใส่ ```html)"
 )
@@ -1150,7 +1158,8 @@ _SECTION_WRITER_SYS = (
     "3. เน้นอย่างมีระดับเหมือนคนสรุปจริง: <strong>ตัวหนา</strong>=คำหลัก/ชื่อผู้รับผิดชอบ, <u>ขีดเส้นใต้</u>=มติ/กำหนดเวลา, "
     "<mark>ไฮไลต์</mark>=ตัวเลข/ข้อสรุปชี้ขาด (1–3 จุดต่อหัวข้อ) คั่นหัวข้อใหญ่ด้วย <hr>\n"
     "4. หากมีตัวเลขเปรียบเทียบหลายรายการ ใช้ <table class=\"corp-table\"><thead>..</thead><tbody>..</tbody></table>\n"
-    "5. ห้ามเดา ห้ามแต่งเติม ส่วนที่ไม่แน่ใจไม่ต้องใส่ ห้ามเขียนบทสรุปผู้บริหาร/หัวกระดาษ/ลายเซ็น (ระบบทำให้) ห้ามอีโมจิ ห้ามภาษาจีน ห้าม ```\n"
+    "5. ห้ามเดา ห้ามแต่งเติม ข้อเท็จจริงที่มีเครื่องหมาย [?] ให้เขียนได้แต่ครอบด้วย <span class=\"unsure\">...</span> เขียนเหมือนเลขานุการที่นั่งจดเอง (ใครเสนอ ใครเห็นต่าง ตกลงอะไร) "
+    "ห้ามเขียนบทสรุปผู้บริหาร/หัวกระดาษ/ลายเซ็น (ระบบทำให้) ห้ามอีโมจิ ห้ามภาษาจีน ห้าม ```\n"
     "6. หลังจบ HTML ให้พิมพ์บรรทัด ===DIGEST=== แล้วตามด้วยข้อเท็จจริงสำคัญที่สุดของช่วงนี้ (ตัวเลข มติ ผู้รับผิดชอบ กำหนดเวลา) เป็น bullet ข้อความธรรมดาไม่เกิน 10 ข้อ"
 )
 
@@ -1159,9 +1168,128 @@ _FRONT_MATTER_INSTRUCTION = (
     "เขียนเฉพาะ 2 ส่วนนี้เท่านั้น คั่นด้วยบรรทัด ===BOTTOM===\n"
     "ส่วนบน: <h1>ชื่อเรื่องที่สะท้อนเนื้อหาจริง</h1> + กล่อง corp-exec-box (Executive Highlights 4–6 ข้อ) + corp-kpi-row (ถ้ามีตัวเลขเด่น) + corp-chart (ถ้ามีตัวเลขเปรียบเทียบ)\n"
     "ส่วนล่าง: <h2>มติและแผนงานที่ต้องดำเนินการ (Action Items)</h2> ตาราง corp-table รวมทุกงาน (ลำดับ | งาน | ผู้รับผิดชอบ | กำหนดเวลา) "
-    "และ <h2>ข้อสรุปและขั้นตอนถัดไป</h2> 1–2 ย่อหน้า\n"
+    "และ <h2>ข้อสรุปและขั้นตอนถัดไป</h2> 1–2 ย่อหน้า "
+    "(ถ้าข้อเท็จจริงมีเครื่องหมาย [?] ให้เพิ่ม corp-review-box สรุปประเด็นที่ควรตรวจสอบไว้ในส่วนล่างด้วย)\n"
     "ห้ามเขียนรายละเอียดรายวาระซ้ำ ใช้เฉพาะข้อเท็จจริงที่ให้มา ห้ามเดา"
 )
+
+
+_TRANSCRIPT_POLISH_SYS = (
+    "คุณคือบรรณาธิการตรวจแก้ข้อความถอดเสียงภาษาไทยจากการประชุม (Thai ASR proofreader) ที่ละเอียดและระมัดระวังมาก\n"
+    "กฎ (ต้องทำตามทุกข้อ):\n"
+    "1. คงทุกย่อหน้าและเครื่องหมายเวลา [MM:SS] ไว้ครบ ตำแหน่งและลำดับเดิม\n"
+    "2. แก้เฉพาะคำที่ถอดเสียงผิดอย่างชัดเจนเมื่อดูจากบริบท เช่น คำพ้องเสียง ศัพท์เทคนิค/ชื่อเฉพาะที่สะกดเพี้ยน "
+    "(ตัวอย่าง 'ชีวมวิตว์' → 'ชีวมวล', 'ประหลังงาน' → 'พลังงาน') และใช้ชื่อเฉพาะที่ปรากฏซ้ำในข้อความให้สะกดตรงกัน\n"
+    "3. ตัดคำซ้ำติดกันและคำเติมที่ไม่มีความหมาย (เอ่อ อ่า อืม) เว้นวรรคระหว่างวลีให้อ่านง่าย\n"
+    "4. ห้ามสรุป ห้ามเรียบเรียงประโยคใหม่ ห้ามเพิ่มหรือตัดเนื้อหา ห้ามแปลภาษา ห้ามใส่คำอธิบาย\n"
+    "5. คำหรือวลีที่ยังฟังไม่ออก/ไม่แน่ใจ ให้คงไว้ตามเดิมแล้วต่อท้ายด้วย (?) ; ถ้าแก้คำที่มี (?) ได้อย่างมั่นใจให้ลบ (?) ออก\n"
+    "6. ตอบกลับเฉพาะข้อความที่ตรวจแก้แล้วเท่านั้น"
+)
+_TS_MARK_RE = re.compile(r"\[\d{1,3}:\d{2}\]")
+
+
+async def polish_transcript(
+    transcript: str,
+    progress_cb: Optional[Callable[[str, float], None]] = None,
+    max_chars: int = 150_000,
+) -> dict[str, Any]:
+    """Context-aware LLM proofreading of a Whisper transcript with strict structural validation per block."""
+    raw = (transcript or "").strip()
+    if not raw or len(raw) > max_chars:
+        return {"transcript": raw, "polished": False, "blocks": 0, "fixed_blocks": 0}
+
+    paras = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    cur_len = 0
+    for p in paras:
+        if cur and cur_len + len(p) > 2400:
+            groups.append(cur)
+            cur, cur_len = [], 0
+        cur.append(p)
+        cur_len += len(p)
+    if cur:
+        groups.append(cur)
+
+    out: list[str] = [""] * len(groups)
+    accepted = 0
+    done = 0
+    sem = asyncio.Semaphore(3)
+
+    async def _one(i: int, g: list[str]) -> None:
+        nonlocal accepted, done
+        src = "\n\n".join(g)
+        out[i] = src
+        async with sem:
+            try:
+                res = await call_ai_chat(
+                    [
+                        {"role": "system", "content": _TRANSCRIPT_POLISH_SYS},
+                        {"role": "user", "content": src},
+                    ],
+                    temperature=0.1,
+                    # gpt-oss reasoning tokens count against max_tokens -> leave generous headroom to avoid truncation
+                    max_tokens=min(6000, int(estimate_tokens(src) * 2.2) + 1500),
+                    reasoning_effort="low",
+                )
+                txt = sanitize_thai_llm_output(res.get("content") or "").strip()
+                txt = re.sub(r"<[^>]+>", "", txt).strip()
+                ratio = len(txt) / float(max(1, len(src)))
+                ts_src = len(_TS_MARK_RE.findall(src))
+                ts_out = len(_TS_MARK_RE.findall(txt))
+                # Structural guard: same timestamps, no large additions/deletions -> otherwise keep the raw block
+                if txt and 0.6 <= ratio <= 1.35 and ts_out >= ts_src - 1:
+                    out[i] = txt
+                    accepted += 1
+            except Exception:
+                pass
+        done += 1
+        if progress_cb:
+            try:
+                progress_cb(f"AI ตรวจแก้คำที่ถอดผิดแล้ว {done}/{len(groups)} ช่วง", done / float(len(groups)))
+            except Exception:
+                pass
+
+    await asyncio.gather(*(_one(i, g) for i, g in enumerate(groups)))
+    return {
+        "transcript": "\n\n".join(out).strip(),
+        "polished": accepted > 0,
+        "blocks": len(groups),
+        "fixed_blocks": accepted,
+    }
+
+
+def ensure_review_box(html_str: str) -> str:
+    """Guarantee a 'needs review' box listing every AI-uncertain point (span.unsure) and clean raw [?] markers."""
+    s = html_str or ""
+    # Raw [?] markers the model left inline -> visible '(?)' so they are never silently lost
+    s = re.sub(r"\[\?\]\s*", "(?) ", s)
+    if "corp-review-box" in s:
+        return s
+    spans = re.findall(
+        r'<span\b[^>]*class="[^"]*\bunsure\b[^"]*"[^>]*>([\s\S]*?)</span>', s, flags=re.IGNORECASE
+    )
+    titles = re.findall(
+        r'<span\b[^>]*class="[^"]*\bunsure\b[^"]*"[^>]*?title="([^"]*)"', s, flags=re.IGNORECASE
+    )
+    items: list[str] = []
+    seen: set[str] = set()
+    for i, inner in enumerate(spans):
+        txt = re.sub(r"<[^>]+>", "", inner).strip()
+        if not txt or txt in seen:
+            continue
+        seen.add(txt)
+        reason = titles[i].strip() if i < len(titles) and titles[i].strip() else "ถอดเสียง/ต้นฉบับไม่ชัดเจน"
+        items.append(f"<li><strong>{html_lib.escape(txt[:120])}</strong> — {html_lib.escape(reason[:160])}</li>")
+        if len(items) >= 15:
+            break
+    if not items:
+        return s
+    box = (
+        '<div class="corp-review-box"><strong>ประเด็นที่ควรตรวจสอบ (AI ไม่มั่นใจ)</strong>'
+        f"<ul>{''.join(items)}</ul></div>"
+    )
+    return f"{s}\n{box}"
 
 
 def _normalize_report_headings(content: str) -> str:
@@ -1170,7 +1298,7 @@ def _normalize_report_headings(content: str) -> str:
     if not re.search(r"<h2\b", html_out, re.IGNORECASE) and len(re.findall(r"<h3\b", html_out, re.IGNORECASE)) >= 2:
         html_out = re.sub(r"<(/?)h3\b", r"<\1h2", html_out, flags=re.IGNORECASE)
         html_out = re.sub(r"<(/?)h4\b", r"<\1h3", html_out, flags=re.IGNORECASE)
-    return html_out
+    return ensure_review_box(html_out)
 
 
 def _renumber_h2_sections(html_str: str) -> str:
@@ -1256,7 +1384,9 @@ async def smart_summarize_text(
         "คุณคือผู้ช่วยสกัดข้อเท็จจริงจากบันทึกการประชุม/เอกสารยาว (อาจมาจากการถอดเสียงที่มีคำผิดบ้าง) จงสกัดเฉพาะข้อเท็จจริงที่มีอยู่จริงและชัดเจนในข้อความส่วนนี้เท่านั้น "
         "ได้แก่ หัวข้อที่หารือ เหตุผล/ความเห็นของแต่ละฝ่าย ตัวเลข วันที่ จำนวนเงิน ชื่อบุคคล/หน่วยงาน ปัญหา/ข้อจำกัด มติที่ประชุม และงานที่ต้องทำ (Action Items) "
         "ตอบเป็นรายการ bullet ภาษาไทยที่ชัดเจน ตรงตามต้นฉบับ (แก้คำที่ถอดเสียงผิดชัดเจนให้ถูกตามบริบทได้ เช่น ศัพท์เทคนิคที่สะกดผิด)\n"
-        "ข้อห้ามเด็ดขาด: ห้ามเดา ห้ามแต่งข้อมูลเพิ่ม **ส่วนใดที่ฟังไม่ชัด คลุมเครือ หรือไม่แน่ใจให้ข้ามไปเลย ไม่ต้องใส่มา** "
+        "ข้อห้ามเด็ดขาด: ห้ามเดา ห้ามแต่งข้อมูลเพิ่ม **ข้อเท็จจริงสำคัญที่ฟังไม่ชัดหรือไม่มั่นใจ (ชื่อ/ตัวเลข/ศัพท์เทคนิค) ให้ใส่ได้โดยขึ้นต้นด้วย [?] พร้อมเหตุผลสั้นๆ** "
+        "สิ่งที่อยู่ในต้นฉบับซึ่งมีเครื่องหมาย (?) คือส่วนที่ระบบถอดเสียงไม่มั่นใจ ให้ใช้ด้วยความระวังและกำกับด้วย [?] หากเป็นข้อเท็จจริงสำคัญ "
+        "ส่วนที่เป็นเสียงรบกวนหรือไม่มีความหมายให้ข้าม "
         "ห้ามเขียนคำขอโทษ (เช่น 'ขออภัยในความสับสน') ห้ามมีตัวอักษรภาษาจีน (CJK)"
     )
     notes: list[str] = [""] * len(chunks)
@@ -1398,6 +1528,7 @@ async def smart_summarize_text(
     body = "\n".join(s for s in sections_html if s)
     full = "\n".join(x for x in (top_html, body, bottom_html) if x)
     full = _renumber_h2_sections(full)
+    full = ensure_review_box(full)
     return {
         "content": full,
         "model_used": model_used,
@@ -2226,6 +2357,8 @@ class _HtmlToDocxBuilder(HTMLParser):
         self.in_sign_dual_col = False
         self.current_sign_col: list[str] = []
         self.highlight: Optional[Any] = None
+        self.span_stack: list[bool] = []
+        self.unsure_depth = 0
 
     def _active_div_classes(self) -> set[str]:
         classes: set[str] = set()
@@ -2350,6 +2483,11 @@ class _HtmlToDocxBuilder(HTMLParser):
                 self.highlight = WD_COLOR_INDEX.TURQUOISE
             else:
                 self.highlight = WD_COLOR_INDEX.YELLOW
+        elif t == "span":
+            is_unsure = "unsure" in cls_tokens
+            self.span_stack.append(is_unsure)
+            if is_unsure:
+                self.unsure_depth += 1
         elif t == "ul":
             self.list_stack.append("ul")
         elif t == "ol":
@@ -2448,6 +2586,17 @@ class _HtmlToDocxBuilder(HTMLParser):
             self.underline = False
         elif t == "mark":
             self.highlight = None
+        elif t == "span":
+            was_unsure = self.span_stack.pop() if self.span_stack else False
+            if was_unsure:
+                self.unsure_depth = max(0, self.unsure_depth - 1)
+                if self.in_cell:
+                    self.current_cell.append(" (?)")
+                elif self.current_para is not None:
+                    mr = self.current_para.add_run(" (?)")
+                    mr.bold = True
+                    mr.font.name = "Prompt"
+                    mr.font.color.rgb = RGBColor(0xEA, 0x58, 0x0C)
         elif t in ("ul", "ol"):
             if self.list_stack:
                 self.list_stack.pop()
@@ -2521,6 +2670,10 @@ class _HtmlToDocxBuilder(HTMLParser):
         run.underline = self.underline
         if self.highlight is not None:
             run.font.highlight_color = self.highlight
+        if self.unsure_depth > 0:
+            run.font.color.rgb = RGBColor(0x9A, 0x34, 0x12)
+            run.underline = WD_UNDERLINE.DOTTED
+            run.font.highlight_color = WD_COLOR_INDEX.YELLOW
         run.font.name = "Prompt"
 
 

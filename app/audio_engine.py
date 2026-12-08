@@ -715,6 +715,9 @@ async def transcribe_via_groq_direct(
                     if not txt:
                         continue
                     prev_clean = txt
+                    # Surface Whisper's own uncertainty so reviewers know which phrases to double-check
+                    if avg_lp < -0.95 and not txt.endswith("(?)"):
+                        txt = f"{txt} (?)"
                     ts = _format_mm_ss(st)
                     segments.append({"start": st, "end": en, "timestamp": ts, "text": txt})
 
