@@ -1625,6 +1625,26 @@ def api_public_share(token: str):
     return {"ok": True, "document": doc}
 
 
+@app.get("/share/{token}/docx")
+def api_public_share_docx(token: str):
+    row = _get_valid_shared_doc(token)
+    title = row.get("title") or "เอกสารจาก Sarup AI"
+    orientation = _normalize_orientation(row.get("page_orientation"))
+    docx_bytes = html_to_docx_bytes(
+        title=title,
+        html_str=row.get("content_html") or "",
+        page_orientation=orientation,
+        branding=get_branding_settings(),
+    )
+    safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", title).strip()[:80] or "sarup-document"
+    encoded_name = quote(f"{safe_name}.docx")
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f"attachment; filename=\"document.docx\"; filename*=UTF-8''{encoded_name}"},
+    )
+
+
 @app.get("/share/{token}", response_class=HTMLResponse)
 def page_public_share(token: str):
     row = _get_valid_shared_doc(token)
@@ -1632,232 +1652,257 @@ def page_public_share(token: str):
     author = html_lib.escape(row.get("author_name") or row.get("author_username") or "Sarup AI")
     updated = html_lib.escape(row.get("updated_at") or "")
     orientation = _normalize_orientation(row.get("page_orientation"))
-    paper_width = "297mm" if orientation == "landscape" else "210mm"
-    paper_min_h = "210mm" if orientation == "landscape" else "297mm"
-    page_css_size = "A4 landscape" if orientation == "landscape" else "A4 portrait"
     body_html = row.get("content_html") or "<p></p>"
+    safe_token = html_lib.escape(token, quote=True)
 
     page = f"""<!DOCTYPE html>
-<html lang="th">
+<html lang="th" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>{title} — Sarup AI</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=26" />
   <style>
-    :root {{ color-scheme: light; }}
-    * {{ box-sizing: border-box; }}
-    body {{
+    html, body {{
       margin: 0;
-      padding: 24px 16px 64px;
-      background: #F7F7F8;
+      padding: 0;
+      background: #F1F2F4;
       color: #18181B;
       font-family: 'Prompt', -apple-system, BlinkMacSystemFont, sans-serif;
-      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+      min-height: 100vh;
     }}
-    .topbar {{
-      max-width: {paper_width};
-      margin: 0 auto 18px;
-      padding: 12px 18px;
+    .share-shell {{
+      width: 100%;
+      max-width: 100%;
+      padding: 14px 12px 56px;
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }}
+    .share-topbar {{
+      width: 100%;
+      max-width: 210mm;
+      margin: 0 auto 14px;
+      padding: 10px 14px;
       background: #FFFFFF;
       border: 1px solid rgba(0, 0, 0, 0.08);
       border-radius: 14px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       flex-wrap: wrap;
+      box-sizing: border-box;
     }}
-    .brand {{
+    .share-topbar.landscape {{ max-width: 297mm; }}
+    .share-brand-col {{
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 200px;
+    }}
+    .share-brand-row {{
       display: flex;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
+    }}
+    .share-brand {{
       font-weight: 600;
       font-size: 15px;
       color: #18181B;
       text-decoration: none;
     }}
-    .meta {{
-      font-size: 13px;
+    .share-page-badge {{
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #ECFDF5;
+      color: #047857;
+      border: 1px solid #A7F3D0;
+      font-size: 11.5px;
+      font-weight: 600;
+    }}
+    .share-meta {{
+      font-size: 12px;
       color: #6B7280;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }}
-    .btn {{
-      font-family: 'Prompt', sans-serif;
-      font-size: 13px;
-      font-weight: 500;
-      border: none;
-      border-radius: 10px;
-      padding: 8px 16px;
-      background: #18181B;
-      color: #fff;
-      cursor: pointer;
-    }}
-    .btn:hover {{ background: #27272A; }}
-    .a4-paper {{
-      width: 100%;
-      max-width: {paper_width};
-      min-height: {paper_min_h};
-      margin: 0 auto;
-      background: #FFFFFF;
-      border: 1px solid rgba(0, 0, 0, 0.08);
-      border-radius: 8px;
-      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
-      padding: 20mm 20mm;
-      line-height: 1.75;
-      font-size: 15px;
-    }}
-    .a4-paper h1 {{ font-size: 24px; margin: 0 0 12px; font-weight: 600; }}
-    .a4-paper h2 {{ font-size: 18px; margin: 22px 0 8px; font-weight: 600; }}
-    .a4-paper h3 {{ font-size: 16px; margin: 16px 0 6px; font-weight: 600; }}
-    .a4-paper p {{ margin: 0 0 12px; }}
-    .a4-paper ul, .a4-paper ol {{ margin: 0 0 14px; padding-left: 24px; }}
-    .a4-paper table {{ width: 100%; border-collapse: collapse; margin: 14px 0; }}
-    .a4-paper th, .a4-paper td {{ border: 1px solid #D4D4D8; padding: 8px 10px; text-align: left; }}
-    .a4-paper th {{ background: #F4F4F5; font-weight: 600; }}
-    .a4-paper hr {{ border: none; border-top: 1px solid #E4E4E7; margin: 18px 0; }}
-    .a4-paper blockquote {{ border-left: 3px solid #18181B; margin: 12px 0; padding: 4px 14px; color: #3F3F46; }}
-    .a4-paper .corp-letterhead {{
+    .share-actions {{
       display: flex;
-      justify-content: space-between;
       align-items: center;
+      gap: 6px;
       flex-wrap: wrap;
-      gap: 10px;
-      padding-bottom: 10px;
-      margin-bottom: 14px;
-      border-bottom: 2px solid #007A5E;
     }}
-    .a4-paper .corp-logo-wrap {{
-      display: flex;
+    .share-btn {{
+      font-family: 'Prompt', sans-serif;
+      font-size: 12.5px;
+      font-weight: 500;
+      border: 1px solid #D4D4D8;
+      border-radius: 10px;
+      padding: 7px 12px;
+      background: #FFFFFF;
+      color: #18181B;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
       align-items: center;
+      gap: 5px;
+      white-space: nowrap;
     }}
-    .a4-paper .corp-logo-img {{
-      height: 42px;
-      width: auto;
-      max-width: 280px;
-      object-fit: contain;
-      display: block;
+    .share-btn:hover {{ background: #F4F4F5; }}
+    .share-btn.primary {{
+      background: #18181B;
+      color: #FFFFFF;
+      border-color: #18181B;
     }}
-    .a4-paper .corp-hashtag {{
-      color: #007A5E;
-      font-weight: 700;
-      font-size: 0.92rem;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      text-align: right;
-    }}
-    .a4-paper .corp-doc-title {{
-      text-align: center;
-      font-weight: 700;
-      font-size: 1.35rem;
-      text-decoration: underline;
-      text-underline-offset: 4px;
-      margin: 6px 0 2px;
-      color: #18181B;
-    }}
-    .a4-paper .corp-doc-dept {{
-      text-align: center;
-      font-weight: 600;
-      font-size: 0.98rem;
-      color: #27272A;
-      margin-bottom: 10px;
-    }}
-    .a4-paper .corp-date {{
-      text-align: right;
-      font-size: 0.92rem;
-      margin: 6px 0 10px;
-      color: #18181B;
-    }}
-    .a4-paper .corp-meta-table {{
+    .share-btn.primary:hover {{ background: #27272A; }}
+    .share-stage {{
       width: 100%;
-      border-collapse: collapse;
-      margin: 6px 0 12px;
+      max-width: 100%;
+      display: flex;
+      justify-content: center;
+      overflow: hidden;
+      padding: 4px 0 24px;
+      box-sizing: border-box;
     }}
-    .a4-paper .corp-meta-table td {{
-      border: none;
-      padding: 2px 6px 2px 0;
-      vertical-align: top;
+    #share-continuous {{
+      width: min(210mm, 100%);
+      max-width: 100%;
+      box-sizing: border-box;
     }}
-    .a4-paper .corp-meta-table td:first-child {{
-      width: 92px;
-      font-weight: 600;
-    }}
-    .a4-paper .corp-subject-banner {{
-      background: #D6EEF8;
-      border-top: 1px solid #93C5E2;
-      border-bottom: 1px solid #93C5E2;
-      text-align: center;
-      padding: 7px 14px;
-      margin: 12px 0 16px;
-      color: #111827;
-      font-weight: 600;
-      text-decoration: underline;
-    }}
-    .a4-paper .corp-indent {{
-      text-indent: 2.5em;
-      text-align: justify;
-      line-height: 1.75;
-    }}
-    .a4-paper .corp-table th {{
-      background: #D6EEF8;
-      color: #111827;
-      border: 1px solid #94A3B8;
-    }}
-    .a4-paper .corp-table td {{
-      border: 1px solid #CBD5E1;
-    }}
-    .a4-paper .corp-cat-blue td {{ background: #E8F4FA; }}
-    .a4-paper .corp-cat-peach td {{ background: #FDEEE4; }}
-    .a4-paper .corp-cat-green td {{ background: #E6F5EC; }}
-    .a4-paper .corp-sign-block {{
-      margin-top: 28px;
-      margin-left: auto;
-      width: 260px;
-      text-align: center;
-      line-height: 1.7;
-      page-break-inside: avoid;
-    }}
-    .a4-paper .corp-sign-dual {{
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 24px;
-      margin-top: 28px;
-      text-align: center;
-      page-break-inside: avoid;
-    }}
-    @media (max-width: 640px) {{
-      .a4-paper {{ padding: 24px 18px; min-height: auto; }}
+    #share-continuous.landscape {{ width: min(297mm, 100%); }}
+    #share-continuous.hidden {{ display: none !important; }}
+    #share-source {{ display: none !important; }}
+    .share-shell .corp-letterhead {{ cursor: default !important; outline: none !important; }}
+    .share-shell .corp-letterhead:hover {{ outline: none !important; }}
+    .share-shell .corp-letterhead::after,
+    .share-shell .corp-letterhead:hover::after {{ display: none !important; content: none !important; }}
+    @media (max-width: 520px) {{
+      .share-shell {{ padding: 10px 6px 40px; }}
+      .share-topbar {{ padding: 10px 10px; border-radius: 12px; }}
+      .share-actions {{ width: 100%; }}
+      .share-btn {{ flex: 1 1 auto; justify-content: center; font-size: 12px; padding: 7px 8px; }}
+      #share-continuous {{ padding: 18px 14px !important; min-height: auto !important; }}
     }}
     @media print {{
-      @page {{ size: {page_css_size}; margin: 14mm; }}
-      body {{ background: #fff; padding: 0; }}
-      .topbar {{ display: none !important; }}
-      .a4-paper, .a4-paper .corp-subject-banner, .a4-paper .corp-table th, .a4-paper .corp-letterhead,
-      .a4-paper .corp-cat-blue td, .a4-paper .corp-cat-peach td, .a4-paper .corp-cat-green td {{
-        -webkit-print-color-adjust: exact;
-        print-color-adjust: exact;
-      }}
-      .a4-paper {{
-        box-shadow: none;
-        border: none;
-        border-radius: 0;
-        padding: 0;
-        max-width: none;
-        min-height: auto;
-      }}
+      html, body {{ background: #FFFFFF !important; overflow: visible !important; }}
+      .share-shell {{ padding: 0 !important; display: block !important; }}
+      .share-topbar {{ display: none !important; }}
+      .share-stage {{ padding: 0 !important; display: block !important; overflow: visible !important; }}
+      #share-continuous {{ display: none !important; }}
     }}
   </style>
 </head>
 <body>
-  <header class="topbar">
-    <a class="brand" href="/">Sarup AI</a>
-    <div class="meta">โดย {author} · อัปเดตล่าสุด {updated} (+07)</div>
-    <button class="btn" onclick="window.print()">พิมพ์ / บันทึก PDF</button>
-  </header>
-  <article class="a4-paper">
-    {body_html}
-  </article>
+  <div class="share-shell">
+    <header class="share-topbar {orientation}">
+      <div class="share-brand-col">
+        <div class="share-brand-row">
+          <a class="share-brand" href="/">Sarup AI</a>
+          <span class="share-page-badge" id="share-page-count">กำลังจัดหน้า A4...</span>
+        </div>
+        <div class="share-meta">โดย {author} · อัปเดตล่าสุด {updated} (+07)</div>
+      </div>
+      <div class="share-actions">
+        <button type="button" class="share-btn" id="btn-share-mode">อ่านต่อเนื่อง</button>
+        <a class="share-btn" href="/share/{safe_token}/docx">Word (.DOCX)</a>
+        <button type="button" class="share-btn primary" id="btn-share-print">พิมพ์ / บันทึก PDF</button>
+      </div>
+    </header>
+
+    <main class="share-stage" id="share-stage">
+      <div id="a4-pages" class="a4-pages">
+        <div id="a4-pages-scaler" class="a4-pages-scaler"></div>
+      </div>
+      <article id="share-continuous" class="a4-paper share-paper {orientation} hidden">
+        <div class="a4-editor">{body_html}</div>
+      </article>
+      <template id="share-source">{body_html}</template>
+    </main>
+  </div>
+
+  <script src="/static/a4-pager.js?v=26"></script>
+  <script>
+    (function () {{
+      const orient = "{orientation}";
+      const pagesWrap = document.getElementById("a4-pages");
+      const scaler = document.getElementById("a4-pages-scaler");
+      const stage = document.getElementById("share-stage");
+      const cont = document.getElementById("share-continuous");
+      const badge = document.getElementById("share-page-count");
+      const modeBtn = document.getElementById("btn-share-mode");
+      const printBtn = document.getElementById("btn-share-print");
+      const srcTpl = document.getElementById("share-source");
+      const rawHtml = srcTpl ? srcTpl.innerHTML : "";
+      let pageView = true;
+
+      function renderPages() {{
+        if (!window.SarupA4Pager) return 0;
+        scaler.style.transform = "";
+        const n = window.SarupA4Pager.paginateHtml(rawHtml, scaler, orient, {{ editable: false }});
+        if (n > 0) {{
+          window.SarupA4Pager.fitPagesToStage(pagesWrap, scaler, stage);
+          if (badge) badge.textContent = n + " หน้า A4";
+        }}
+        return n;
+      }}
+
+      function setMode(isPageView) {{
+        pageView = Boolean(isPageView);
+        pagesWrap.classList.toggle("hidden", !pageView);
+        cont.classList.toggle("hidden", pageView);
+        if (modeBtn) modeBtn.textContent = pageView ? "อ่านต่อเนื่อง" : "มุมมองหน้า A4";
+        if (pageView) renderPages();
+      }}
+
+      modeBtn?.addEventListener("click", () => setMode(!pageView));
+      printBtn?.addEventListener("click", () => {{
+        const wasPage = pageView;
+        if (!wasPage) setMode(true);
+        else renderPages();
+        window.SarupA4Pager.printPaginatedSheets(orient, null, () => {{
+          if (!wasPage) setMode(false);
+          else window.SarupA4Pager.fitPagesToStage(pagesWrap, scaler, stage);
+        }});
+      }});
+
+      let resizeTimer = null;
+      const onResize = () => {{
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {{
+          if (pageView) window.SarupA4Pager.fitPagesToStage(pagesWrap, scaler, stage);
+        }}, 80);
+      }};
+      window.addEventListener("resize", onResize);
+      window.addEventListener("orientationchange", () => setTimeout(() => {{ if (pageView) renderPages(); }}, 200));
+
+      async function boot() {{
+        if (document.fonts && document.fonts.ready) {{
+          try {{ await document.fonts.ready; }} catch (_) {{}}
+        }}
+        renderPages();
+        // Re-paginate once images (e.g. corporate logo) finish loading so heights are exact
+        const imgs = Array.from(scaler.querySelectorAll("img"));
+        const pending = imgs.filter((img) => !img.complete);
+        if (pending.length) {{
+          await Promise.all(pending.map((img) => new Promise((r) => {{ img.onload = r; img.onerror = r; }})));
+          renderPages();
+        }}
+      }}
+      boot();
+    }})();
+  </script>
 </body>
 </html>"""
     return HTMLResponse(content=page)

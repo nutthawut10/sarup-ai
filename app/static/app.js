@@ -1575,12 +1575,17 @@
     const wrap = $('a4-pages');
     const scaler = $('a4-pages-scaler');
     if (!wrap || !scaler || wrap.classList.contains('hidden')) return;
+    if (window.SarupA4Pager?.fitPagesToStage) {
+      window.SarupA4Pager.fitPagesToStage(wrap, scaler, $('a4-stage'));
+      return;
+    }
     scaler.style.transform = '';
     wrap.style.height = '';
     wrap.style.width = '';
     const sheetW = scaler.firstElementChild?.offsetWidth || 0;
     if (!sheetW) return;
-    const avail = Math.max(240, ($('a4-stage')?.clientWidth || window.innerWidth) - 24);
+    const stageW = $('a4-stage')?.clientWidth || window.innerWidth;
+    const avail = Math.max(240, stageW - (stageW <= 480 ? 12 : 24));
     const s = Math.min(1, avail / sheetW);
     if (s < 1) {
       scaler.style.transform = `scale(${s})`;
@@ -3132,6 +3137,7 @@
       }
     }, true);
     window.addEventListener('resize', () => { if (state.pageView) fitPagesToStage(); });
+    window.addEventListener('orientationchange', () => setTimeout(() => { if (state.pageView) renderPageView(); }, 200));
     try { state.pageView = localStorage.getItem('sarup_page_view') !== '0'; } catch (_) { state.pageView = true; }
     setPageView(state.pageView);
     $('btn-toggle-highlight')?.addEventListener('mousedown', (e) => e.preventDefault());
