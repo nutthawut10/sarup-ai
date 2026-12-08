@@ -1298,6 +1298,8 @@ def api_delete_document(
             raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
         db.execute("DELETE FROM document_versions WHERE document_id = ?", (doc_id,))
         db.execute("UPDATE summary_jobs SET document_id = NULL WHERE document_id = ?", (doc_id,))
+        db.execute("UPDATE uploaded_files SET document_id = NULL WHERE document_id = ?", (doc_id,))
+        db.execute("UPDATE background_jobs SET document_id = NULL WHERE document_id = ?", (doc_id,))
         db.execute("DELETE FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
     return {"ok": True}
 
@@ -1850,6 +1852,7 @@ def api_export_docx(
 
 
 @app.get("/api/documents/{doc_id}/export/md")
+@app.get("/api/documents/{doc_id}/export/markdown")
 def api_export_md(
     doc_id: int,
     user: dict[str, Any] = Depends(get_current_user),
@@ -2985,6 +2988,19 @@ def serve_static(file_path: str):
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     return FileResponse(str(target), headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/favicon.ico")
+def serve_favicon():
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+        '<rect width="32" height="32" rx="8" fill="#18181B"/>'
+        '<path d="M18 6H10a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V12z" '
+        'fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<path d="M18 6v6h6M12 17h8M12 21h5" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>'
+        "</svg>"
+    )
+    return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/")

@@ -2037,6 +2037,13 @@
     // Logout
     ['btn-logout', 'btn-mobile-logout'].forEach((id) => {
       $(id)?.addEventListener('click', async () => {
+        stopBgJobTimers();
+        state.activeBgJob = null;
+        try {
+          localStorage.removeItem('sarup_active_job_id');
+        } catch (_) {}
+        $('bg-job-card')?.classList.add('hidden');
+        $('topbar-bg-job-pill')?.classList.add('hidden');
         try {
           await api('/api/auth/logout', { method: 'POST' });
         } catch (_) {
