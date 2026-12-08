@@ -1,0 +1,1035 @@
+<!DOCTYPE html>
+<html lang="th" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Sarup AI — Smart Summarizer &amp; A4 Workspace</title>
+  <meta name="description" content="Sarup AI — แพลตฟอร์มสรุปเนื้อหา ถอดเสียงทุกฟอร์แมต และแก้ไขเอกสาร A4 ระดับมืออาชีพ" />
+  <meta name="theme-color" content="#F7F7F8" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
+</head>
+<body>
+  <!-- Status Pill (Minimalist Top Notification) -->
+  <div id="dynamic-island" class="status-pill-toast" role="status" aria-live="polite" aria-hidden="true">
+    <span class="sp-indicator" id="di-indicator"></span>
+    <span class="sp-text" id="di-text">พร้อมใช้งาน</span>
+  </div>
+
+  <!-- Focus Mode Floating Exit Bar -->
+  <div id="focus-exit-bar" class="focus-exit-bar hidden">
+    <button type="button" class="btn-outline sm" id="btn-exit-focus">
+      <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      <span>ออกจากโหมดโฟกัส (Esc)</span>
+    </button>
+    <span class="focus-autosave-dot" id="focus-autosave-text">บันทึกแล้ว</span>
+  </div>
+
+  <!-- ==================== AUTH SCREEN ==================== -->
+  <div id="auth-screen" class="auth-screen hidden">
+    <button type="button" class="icon-btn auth-theme-btn" id="btn-auth-theme" title="สลับโหมดสว่าง/มืด" aria-label="สลับโหมดสว่าง/มืด">
+      <span class="theme-icon-slot"></span>
+    </button>
+
+    <div class="auth-card surface-card">
+      <div class="auth-brand">
+        <div class="brand-mark">
+          <svg class="ico lg" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
+        </div>
+        <div>
+          <h1 class="auth-title">Sarup AI</h1>
+          <p class="auth-subtitle">Smart Summarizer &amp; A4 Document Workspace</p>
+        </div>
+      </div>
+
+      <div class="segmented-control auth-tabs" role="tablist">
+        <button type="button" class="seg-btn active" data-auth-tab="login" role="tab" aria-selected="true">เข้าสู่ระบบ</button>
+        <button type="button" class="seg-btn" data-auth-tab="register" role="tab" aria-selected="false">สมัครสมาชิก</button>
+      </div>
+
+      <form id="login-form" class="auth-form">
+        <div class="form-group">
+          <label for="login-username">ชื่อผู้ใช้ (Username)</label>
+          <input type="text" id="login-username" name="username" class="field-input" placeholder="กรอกชื่อผู้ใช้" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label for="login-password">รหัสผ่าน (Password)</label>
+          <input type="password" id="login-password" name="password" class="field-input" placeholder="กรอกรหัสผ่าน" autocomplete="current-password" required />
+        </div>
+        <div id="login-error" class="form-error hidden"></div>
+        <button type="submit" class="btn-primary btn-full" id="btn-login-submit">เข้าสู่ระบบ</button>
+      </form>
+
+      <form id="register-form" class="auth-form hidden">
+        <div class="form-group">
+          <label for="reg-username">ชื่อผู้ใช้ (Username)</label>
+          <input type="text" id="reg-username" name="username" class="field-input" placeholder="ตัวอักษรภาษาอังกฤษหรือตัวเลข" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label for="reg-display-name">ชื่อแสดงผล (Display Name)</label>
+          <input type="text" id="reg-display-name" name="display_name" class="field-input" placeholder="เช่น คุณสมชาย ใจดี" />
+        </div>
+        <div class="form-group">
+          <label for="reg-email">อีเมล (ไม่บังคับ)</label>
+          <input type="email" id="reg-email" name="email" class="field-input" placeholder="name@example.com" autocomplete="email" />
+        </div>
+        <div class="form-group">
+          <label for="reg-password">รหัสผ่าน (อย่างน้อย 6 ตัวอักษร)</label>
+          <input type="password" id="reg-password" name="password" class="field-input" placeholder="ตั้งรหัสผ่าน" autocomplete="new-password" minlength="6" required />
+        </div>
+        <div id="register-error" class="form-error hidden"></div>
+        <button type="submit" class="btn-primary btn-full" id="btn-register-submit">สร้างบัญชี Sarup AI</button>
+      </form>
+
+      <div class="auth-footer">
+        <span class="mono-text">sarup.nutthawut.dev</span>
+        <span>·</span>
+        <span>v2 Editorial Workspace</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MAIN WORKSPACE SHELL ==================== -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Collapsible Sidebar (Desktop) -->
+    <aside id="sidebar" class="sidebar" aria-label="เมนูหลัก">
+      <div class="sidebar-header">
+        <div class="sidebar-brand" id="sidebar-brand-click" role="button" tabindex="0">
+          <div class="brand-mark sm">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
+          </div>
+          <div class="brand-meta">
+            <span class="brand-name">Sarup AI</span>
+            <span class="brand-tag">A4 Workspace</span>
+          </div>
+        </div>
+        <button type="button" class="icon-btn sm" id="btn-toggle-sidebar" title="ย่อ/ขยายแถบด้านข้าง" aria-label="ย่อ/ขยายแถบด้านข้าง">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button type="button" class="nav-item active" data-page="summarize" title="สรุปเนื้อหา">
+          <svg class="ico nav-ico" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/></svg>
+          <span class="nav-label">สรุปเนื้อหา</span>
+        </button>
+        <button type="button" class="nav-item" data-page="editor" title="แก้ไขเอกสาร A4">
+          <svg class="ico nav-ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h6"/></svg>
+          <span class="nav-label">แก้ไขเอกสาร A4</span>
+        </button>
+        <button type="button" class="nav-item" data-page="docs" title="เอกสารของฉัน">
+          <svg class="ico nav-ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+          <span class="nav-label">เอกสารของฉัน</span>
+          <span class="nav-badge" id="nav-docs-count">0</span>
+        </button>
+        <button type="button" class="nav-item" data-page="templates" title="คลังเทมเพลต">
+          <svg class="ico nav-ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+          <span class="nav-label">คลังเทมเพลต</span>
+        </button>
+        <button type="button" class="nav-item" data-page="admin" title="สถานะระบบ & แอดมิน">
+          <svg class="ico nav-ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span class="nav-label">ระบบ &amp; แอดมิน</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-quick-actions">
+        <button type="button" class="btn-primary btn-full sidebar-new-doc-btn" id="btn-sidebar-new-doc">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          <span class="nav-label">เอกสาร A4 ใหม่</span>
+        </button>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="user-chip" id="btn-open-profile" role="button" tabindex="0" title="ตั้งค่าบัญชี / เปลี่ยนรหัสผ่าน">
+          <div class="user-avatar" id="user-avatar">U</div>
+          <div class="user-info">
+            <div class="user-name" id="user-display-name">ผู้ใช้</div>
+            <div class="user-role" id="user-role-badge">user</div>
+          </div>
+        </div>
+        <div class="sidebar-footer-btns">
+          <button type="button" class="icon-btn sm" id="btn-theme-toggle" title="สลับโหมดสว่าง/มืด" aria-label="สลับโหมดสว่าง/มืด">
+            <span class="theme-icon-slot"></span>
+          </button>
+          <button type="button" class="icon-btn sm danger-hover" id="btn-logout" title="ออกจากระบบ" aria-label="ออกจากระบบ">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Wrapper -->
+    <div class="main-wrapper">
+      <!-- Sticky Topbar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h2 class="topbar-title" id="topbar-title">สรุปเนื้อหาด้วย AI</h2>
+          <span class="topbar-subtitle" id="topbar-subtitle">วางข้อความ อัปโหลดไฟล์เอกสาร ลิงก์เว็บ หรือไฟล์เสียงทุกฟอร์แมต</span>
+        </div>
+        <div class="topbar-right">
+          <button type="button" class="health-pill" id="btn-topbar-health" title="ตรวจสอบสถานะระบบ 3 จุด">
+            <span class="health-dot" id="topbar-health-dot"></span>
+            <span id="topbar-health-text">กำลังตรวจระบบ...</span>
+          </button>
+          <button type="button" class="icon-btn sm mobile-only" id="btn-mobile-theme" title="สลับโหมดสว่าง/มืด">
+            <span class="theme-icon-slot"></span>
+          </button>
+          <button type="button" class="icon-btn sm mobile-only" id="btn-mobile-logout" title="ออกจากระบบ">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Pages Container -->
+      <main class="main-content">
+
+        <!-- ==================== PAGE 1: AI SUMMARIZER HUB ==================== -->
+        <section id="page-summarize" class="page-section active">
+          <div class="summarize-grid">
+            <div class="surface-card sum-input-card">
+              <div class="card-header-row">
+                <div>
+                  <h3 class="card-title">1. แหล่งข้อมูลต้นฉบับ</h3>
+                  <p class="card-desc">รองรับข้อความ ไฟล์เอกสาร ลิงก์เว็บ และไฟล์เสียง/อัดเสียงพูดทุกฟอร์แมต</p>
+                </div>
+              </div>
+
+              <!-- Segmented Input Source Switcher -->
+              <div class="segmented-control source-switcher" role="tablist">
+                <button type="button" class="seg-btn active" data-source="text" role="tab">
+                  <svg class="ico sm" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+                  <span>ข้อความ</span>
+                </button>
+                <button type="button" class="seg-btn" data-source="file" role="tab">
+                  <svg class="ico sm" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+                  <span>ไฟล์เอกสาร</span>
+                </button>
+                <button type="button" class="seg-btn" data-source="url" role="tab">
+                  <svg class="ico sm" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                  <span>ลิงก์เว็บ</span>
+                </button>
+                <button type="button" class="seg-btn" data-source="audio" role="tab">
+                  <svg class="ico sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3M8 22h8"/></svg>
+                  <span>เสียง (Audio)</span>
+                </button>
+              </div>
+
+              <!-- Source Panel: Text -->
+              <div id="source-panel-text" class="source-panel active">
+                <div class="textarea-toolbar">
+                  <span class="meta-hint mono-text" id="sum-text-stats">0 คำ · 0 ตัวอักษร</span>
+                  <div class="toolbar-mini-btns">
+                    <button type="button" class="btn-ghost xs" id="btn-paste-sample">ใส่ตัวอย่าง</button>
+                    <button type="button" class="btn-ghost xs" id="btn-clear-text">ล้างข้อความ</button>
+                  </div>
+                </div>
+                <textarea id="sum-text-input" class="field-textarea" rows="10" placeholder="วางบทความ บันทึกการประชุม อีเมล หรือเนื้อหาที่ต้องการสรุปที่นี่..."></textarea>
+              </div>
+
+              <!-- Source Panel: File -->
+              <div id="source-panel-file" class="source-panel hidden">
+                <div id="file-dropzone" class="file-dropzone" tabindex="0" role="button">
+                  <input type="file" id="sum-file-input" accept=".pdf,.docx,.txt,.md" hidden />
+                  <svg class="ico xl muted-ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/></svg>
+                  <div class="dropzone-title">ลากไฟล์เอกสารมาวาง หรือคลิกเพื่อเลือกไฟล์</div>
+                  <div class="dropzone-sub">รองรับ .PDF, .DOCX, .TXT, .MD</div>
+                </div>
+                <div id="selected-file-card" class="selected-file-card hidden">
+                  <div class="selected-file-info">
+                    <span class="file-badge mono-text" id="selected-file-ext">PDF</span>
+                    <div>
+                      <div class="selected-file-name" id="selected-file-name">document.pdf</div>
+                      <div class="selected-file-size mono-text" id="selected-file-size">0 KB</div>
+                    </div>
+                  </div>
+                  <button type="button" class="btn-ghost xs danger-text" id="btn-remove-file">ลบไฟล์</button>
+                </div>
+              </div>
+
+              <!-- Source Panel: URL -->
+              <div id="source-panel-url" class="source-panel hidden">
+                <div class="form-group">
+                  <label for="sum-url-input">ลิงก์บทความหรือหน้าเว็บ (URL)</label>
+                  <input type="url" id="sum-url-input" class="field-input" placeholder="https://example.com/article" />
+                </div>
+                <p class="meta-hint">ระบบจะดึงเนื้อหาจากหน้าเว็บโดยอัตโนมัติ ตัดโค้ด HTML ส่วนเกินออก แล้วสรุปเป็นเอกสาร A4</p>
+              </div>
+
+              <!-- Source Panel: Audio (All-Format Upload + Live Mic) -->
+              <div id="source-panel-audio" class="source-panel hidden">
+                <!-- Audio Upload Dropzone -->
+                <div id="audio-dropzone" class="file-dropzone compact" tabindex="0" role="button">
+                  <input type="file" id="sum-audio-file-input" accept=".mp3,.wav,.m4a,.ogg,.webm,.aac,.flac,.mp4,.3gp,audio/*,video/mp4" hidden />
+                  <svg class="ico lg muted-ico" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                  <div class="dropzone-title">อัปโหลดไฟล์เสียงทุกประเภท (สูงสุด 50MB)</div>
+                  <div class="dropzone-sub">รองรับ .MP3, .WAV, .M4A, .OGG, .WEBM, .AAC, .FLAC, .MP4, .3GP</div>
+                </div>
+
+                <!-- Selected Audio Preview & Transcribe First -->
+                <div id="selected-audio-card" class="selected-audio-box hidden">
+                  <div class="selected-file-row">
+                    <div class="selected-file-info">
+                      <span class="file-badge mono-text" id="selected-audio-ext">M4A</span>
+                      <div>
+                        <div class="selected-file-name" id="selected-audio-name">recording.m4a</div>
+                        <div class="selected-file-size mono-text" id="selected-audio-size">0 KB</div>
+                      </div>
+                    </div>
+                    <button type="button" class="btn-ghost xs danger-text" id="btn-remove-audio-file">ลบไฟล์</button>
+                  </div>
+                  <audio id="audio-preview-player" class="audio-player" controls></audio>
+                  <div class="audio-transcribe-row">
+                    <select id="audio-transcribe-lang" class="field-select xs" title="ภาษาของไฟล์เสียง">
+                      <option value="auto" selected>ตรวจจับภาษาอัตโนมัติ (Auto)</option>
+                      <option value="th">ภาษาไทย (th)</option>
+                      <option value="en">English (en)</option>
+                    </select>
+                    <button type="button" class="btn-outline sm" id="btn-transcribe-first">
+                      <svg class="ico sm" viewBox="0 0 24 24"><path d="M4 6h16M4 12h12M4 18h8"/></svg>
+                      <span>ถอดเสียงก่อนสรุป (Transcribe First)</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="divider-label"><span>หรืออัดเสียงสดผ่านไมโครโฟน</span></div>
+
+                <div class="audio-controls-bar">
+                  <div class="audio-lang-group">
+                    <label for="audio-lang-select">ภาษาที่พูด</label>
+                    <select id="audio-lang-select" class="field-select xs">
+                      <option value="th-TH" selected>ภาษาไทย (th-TH)</option>
+                      <option value="en-US">English (en-US)</option>
+                    </select>
+                  </div>
+                  <div class="audio-btn-group">
+                    <button type="button" class="btn-mic" id="btn-toggle-mic">
+                      <span class="mic-dot"></span>
+                      <span id="mic-btn-label">เริ่มอัดเสียงสด</span>
+                    </button>
+                    <button type="button" class="btn-ghost xs" id="btn-clear-audio">ล้างข้อความ</button>
+                  </div>
+                </div>
+                <div id="audio-status-line" class="meta-hint" style="margin-bottom:8px;">สามารถอัปโหลดไฟล์เสียงแล้วกดสรุปได้ทันที หรือกด "ถอดเสียงก่อนสรุป" เพื่อตรวจแก้ไขข้อความก่อน</div>
+                <textarea id="sum-audio-transcript" class="field-textarea" rows="6" placeholder="ข้อความที่ถอดเสียงจะแสดงที่นี่พร้อมเวลา [MM:SS] (แก้ไขเพิ่มเติมได้ก่อนสรุป)..."></textarea>
+              </div>
+
+              <!-- Optional Metadata Row -->
+              <div class="sum-meta-row">
+                <div class="form-group flex-1">
+                  <label for="sum-doc-title">ชื่อเอกสาร (ไม่บังคับ)</label>
+                  <input type="text" id="sum-doc-title" class="field-input" placeholder="เว้นว่างเพื่อให้ AI ตั้งชื่อให้อัตโนมัติ" />
+                </div>
+                <div class="form-group">
+                  <label for="sum-folder-select">โฟลเดอร์ปลายทาง</label>
+                  <select id="sum-folder-select" class="field-select">
+                    <option value="">ไม่มีโฟลเดอร์ (หน้าหลัก)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right Column: Summarization Modes + Editorial Options + Action -->
+            <div class="surface-card sum-mode-card">
+              <div class="card-header-row">
+                <div>
+                  <h3 class="card-title">2. รูปแบบและคุณภาพการสรุป</h3>
+                  <p class="card-desc">กำหนดโครงสร้าง ระดับความละเอียด โทนภาษา และเทมเพลตอ้างอิง</p>
+                </div>
+              </div>
+
+              <div class="mode-cards-grid" id="mode-cards-grid">
+                <button type="button" class="mode-card active" data-mode="executive">
+                  <div class="mode-name">บทสรุปผู้บริหาร (Executive)</div>
+                  <div class="mode-sub">กระชับ ชัดเจน เห็นภาพรวม ประเด็นตัดสินใจ และข้อเสนอแนะ</div>
+                </button>
+                <button type="button" class="mode-card" data-mode="bullets">
+                  <div class="mode-name">ประเด็นสำคัญ (Key Bullets)</div>
+                  <div class="mode-sub">จัดกลุ่มเนื้อหาเป็นหัวข้อย่อย อ่านเร็ว เก็บรายละเอียดครบ</div>
+                </button>
+                <button type="button" class="mode-card" data-mode="meeting">
+                  <div class="mode-name">สรุปการประชุม + Action Items</div>
+                  <div class="mode-sub">วาระ มติที่ประชุม และตารางผู้รับผิดชอบพร้อมกำหนดส่ง</div>
+                </button>
+                <button type="button" class="mode-card" data-mode="custom">
+                  <div class="mode-name">คำสั่งกำหนดเอง (Custom Prompt)</div>
+                  <div class="mode-sub">กำหนดโครงสร้างหรือแนวทางการสรุปด้วยตนเอง</div>
+                </button>
+              </div>
+
+              <div id="custom-prompt-wrap" class="form-group hidden" style="margin-top: 12px;">
+                <label for="sum-custom-prompt">คำสั่งเพิ่มเติมถึง AI</label>
+                <textarea id="sum-custom-prompt" class="field-textarea" rows="3" placeholder="เช่น สรุปพร้อมตารางเปรียบเทียบตัวเลขสำคัญและข้อสังเกต..."></textarea>
+              </div>
+
+              <!-- v2 Editorial Controls: Detail Level, Tone, Template -->
+              <div class="editorial-options-box">
+                <div class="editorial-opt-row">
+                  <div class="form-group">
+                    <label for="sum-detail-level">ระดับความละเอียด</label>
+                    <select id="sum-detail-level" class="field-select sm-full">
+                      <option value="deep" selected>ละเอียดครบทุกประเด็น (Deep)</option>
+                      <option value="standard">มาตรฐาน (Standard)</option>
+                      <option value="concise">กระชับ (Concise)</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label for="sum-tone">โทนภาษา</label>
+                    <select id="sum-tone" class="field-select sm-full">
+                      <option value="corporate_memo">บันทึกข้อความองค์กร (Poonphol Style)</option>
+                      <option value="human_natural" selected>ธรรมชาติเหมือนคนเขียน</option>
+                      <option value="executive">ทางการผู้บริหาร</option>
+                      <option value="team">สื่อสารในทีม</option>
+                      <option value="academic">วิชาการ</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-group" style="margin-bottom:0;">
+                  <label for="sum-template-select">จัดรูปแบบตามเทมเพลต (Template-Guided)</label>
+                  <select id="sum-template-select" class="field-select sm-full">
+                    <option value="">ไม่ต้องใช้เทมเพลต (จัดโครงสร้างอัตโนมัติ)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="sum-cta-wrap">
+                <button type="button" class="btn-primary btn-lg btn-full" id="btn-run-summarize">
+                  <svg class="ico" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/></svg>
+                  <span>สรุปด้วย AI และเปิดใน A4 Editor</span>
+                </button>
+                <p class="sum-cta-note">บันทึกอัตโนมัติลงฐานข้อมูล พร้อมตรวจสอบความถูกต้องเทียบกับต้นฉบับได้ทันที</p>
+              </div>
+
+              <!-- Recent Summaries -->
+              <div class="recent-docs-box">
+                <div class="recent-header">
+                  <span>เอกสารล่าสุด</span>
+                  <button type="button" class="btn-link" id="btn-goto-all-docs">ดูทั้งหมด</button>
+                </div>
+                <div id="recent-docs-list" class="recent-docs-list">
+                  <div class="empty-mini">ยังไม่มีเอกสารล่าสุด</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE 2: WORD ONLINE A4 EDITOR ==================== -->
+        <section id="page-editor" class="page-section hidden">
+          <!-- Top Document Action Bar -->
+          <div class="editor-docbar surface-bar">
+            <div class="docbar-left">
+              <input type="text" id="editor-doc-title" class="doc-title-input" placeholder="ชื่อเอกสารไม่มีชื่อ..." value="เอกสารใหม่" />
+              <div class="doc-meta-inline">
+                <select id="editor-folder-select" class="field-select xs" title="โฟลเดอร์">
+                  <option value="">ไม่มีโฟลเดอร์</option>
+                </select>
+                <span id="autosave-badge" class="autosave-badge saved">
+                  <span class="autosave-dot"></span>
+                  <span id="autosave-text">พร้อมแก้ไข</span>
+                </span>
+              </div>
+            </div>
+            <div class="docbar-actions">
+              <button type="button" class="btn-outline sm" id="btn-editor-new" title="สร้างเอกสารเปล่าใหม่">
+                <svg class="ico sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                <span>ใหม่</span>
+              </button>
+              <button type="button" class="btn-outline sm" id="btn-editor-verify" title="ตรวจสอบความถูกต้องเทียบต้นฉบับ">
+                <svg class="ico sm" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
+                <span>ตรวจสอบความถูกต้อง</span>
+              </button>
+              <button type="button" class="btn-outline sm" id="btn-editor-source" title="ดูต้นฉบับ / ข้อความถอดเสียง">
+                <svg class="ico sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>
+                <span>ต้นฉบับ</span>
+              </button>
+              <button type="button" class="btn-primary sm" id="btn-editor-save" title="บันทึกและสร้างเวอร์ชัน (Ctrl+S)">
+                <span>บันทึก</span>
+              </button>
+              <button type="button" class="btn-outline sm" id="btn-editor-versions" title="ประวัติเวอร์ชัน">
+                <span>เวอร์ชัน</span>
+              </button>
+              <button type="button" class="btn-outline sm" id="btn-editor-share" title="แชร์ลิงก์สาธารณะ">
+                <span>แชร์</span>
+              </button>
+              <div class="dropdown-wrap">
+                <button type="button" class="btn-outline sm" id="btn-export-menu">ส่งออก ▾</button>
+                <div id="export-dropdown" class="dropdown-menu surface-card hidden">
+                  <button type="button" class="dropdown-item" id="btn-export-pdf">ส่งออก PDF (พิมพ์ A4)</button>
+                  <button type="button" class="dropdown-item" id="btn-export-docx">ส่งออก Word (.DOCX)</button>
+                  <button type="button" class="dropdown-item" id="btn-export-md">ส่งออก Markdown (.MD)</button>
+                  <div class="dropdown-divider"></div>
+                  <button type="button" class="dropdown-item" id="btn-save-as-template">บันทึกเป็นเทมเพลต</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Rich Formatting Toolbar -->
+          <div class="editor-toolbar surface-bar">
+            <div class="tb-group">
+              <button type="button" class="tb-btn" data-cmd="formatBlock" data-val="H1" title="หัวข้อใหญ่ H1">H1</button>
+              <button type="button" class="tb-btn" data-cmd="formatBlock" data-val="H2" title="หัวข้อรอง H2">H2</button>
+              <button type="button" class="tb-btn" data-cmd="formatBlock" data-val="H3" title="หัวข้อย่อย H3">H3</button>
+              <button type="button" class="tb-btn" data-cmd="formatBlock" data-val="P" title="ย่อหน้าปกติ">P</button>
+            </div>
+            <span class="tb-sep"></span>
+            <div class="tb-group">
+              <button type="button" class="tb-btn" data-cmd="bold" title="ตัวหนา (Ctrl+B)"><b>B</b></button>
+              <button type="button" class="tb-btn" data-cmd="italic" title="ตัวเอียง (Ctrl+I)"><i>I</i></button>
+              <button type="button" class="tb-btn" data-cmd="underline" title="ขีดเส้นใต้ (Ctrl+U)"><u>U</u></button>
+            </div>
+            <span class="tb-sep"></span>
+            <div class="tb-group">
+              <button type="button" class="tb-btn" data-cmd="insertUnorderedList" title="รายการแบบจุด">• List</button>
+              <button type="button" class="tb-btn" data-cmd="insertOrderedList" title="รายการแบบตัวเลข">1. List</button>
+            </div>
+            <span class="tb-sep"></span>
+            <div class="tb-group">
+              <button type="button" class="tb-btn" data-cmd="justifyLeft" title="ชิดซ้าย">ซ้าย</button>
+              <button type="button" class="tb-btn" data-cmd="justifyCenter" title="กึ่งกลาง">กลาง</button>
+              <button type="button" class="tb-btn" data-cmd="justifyRight" title="ชิดขวา">ขวา</button>
+            </div>
+            <span class="tb-sep"></span>
+            <div class="tb-group">
+              <button type="button" class="tb-btn" id="btn-insert-table" title="แทรกตาราง 3×3">ตาราง 3×3</button>
+              <button type="button" class="tb-btn" id="btn-insert-hr" title="แทรกเส้นคั่น">เส้นคั่น</button>
+            </div>
+            <span class="tb-sep"></span>
+            <div class="tb-group tb-right-group">
+              <button type="button" class="tb-btn" id="btn-toggle-orientation" title="สลับแนวตั้ง / แนวนอน A4">แนวตั้ง A4</button>
+              <button type="button" class="tb-btn tb-focus-btn" id="btn-focus-mode" title="โหมดโฟกัสการเขียน">โหมดโฟกัส</button>
+            </div>
+          </div>
+
+          <!-- In-Editor AI Assistant Bar -->
+          <div class="ai-assist-bar surface-bar">
+            <div class="ai-assist-label">
+              <span>AI ช่วยเขียน</span>
+              <span class="ai-scope-hint" id="ai-scope-hint">(คลุมข้อความที่ต้องการ หรือทำทั้งเอกสาร)</span>
+            </div>
+            <div class="ai-assist-chips">
+              <button type="button" class="ai-chip" data-ai-action="formal">ทำให้เป็นทางการ</button>
+              <button type="button" class="ai-chip" data-ai-action="expand">ขยายความ</button>
+              <button type="button" class="ai-chip" data-ai-action="shorten">สรุปให้สั้น</button>
+              <button type="button" class="ai-chip" data-ai-action="translate_en">แปลอังกฤษ</button>
+              <button type="button" class="ai-chip" data-ai-action="translate_th">แปลไทย</button>
+              <button type="button" class="ai-chip" data-ai-action="action_items">สร้าง Action Items</button>
+            </div>
+            <div class="ai-custom-inline">
+              <input type="text" id="ai-inline-prompt" class="field-input xs" placeholder="พิมพ์คำสั่ง /ai เช่น ปรับเป็นอีเมล..." />
+              <button type="button" class="btn-primary xs" id="btn-ai-inline-run">ส่ง AI</button>
+            </div>
+          </div>
+
+          <!-- AI Assist Result Preview Banner -->
+          <div id="ai-assist-preview" class="ai-preview-banner surface-card hidden">
+            <div class="ai-preview-header">
+              <strong>ผลลัพธ์จากผู้ช่วยเขียน AI</strong>
+              <span class="meta-hint mono-text" id="ai-preview-latency"></span>
+            </div>
+            <div id="ai-preview-body" class="ai-preview-body"></div>
+            <div class="ai-preview-actions">
+              <button type="button" class="btn-primary sm" id="btn-ai-apply-replace">แทนที่เนื้อหา</button>
+              <button type="button" class="btn-outline sm" id="btn-ai-apply-append">แทรกต่อท้าย</button>
+              <button type="button" class="btn-ghost sm" id="btn-ai-discard">ยกเลิก</button>
+            </div>
+          </div>
+
+          <!-- Realistic A4 Paper Workspace -->
+          <div class="a4-stage" id="a4-stage">
+            <div id="a4-paper" class="a4-paper portrait">
+              <div id="a4-editor" class="a4-editor" contenteditable="true" spellcheck="true" data-placeholder="เริ่มพิมพ์เอกสารของคุณที่นี่ หรือพิมพ์ /ai ตามด้วยคำสั่งแล้วกด Enter..."></div>
+            </div>
+          </div>
+
+          <!-- Editor Bottom Status Bar -->
+          <div class="editor-statusbar surface-bar">
+            <div class="statusbar-left">
+              <span id="editor-word-count">0 คำ</span>
+              <span>·</span>
+              <span id="editor-char-count">0 ตัวอักษร</span>
+              <span>·</span>
+              <span id="editor-read-time">อ่าน ~1 นาที</span>
+            </div>
+            <div class="statusbar-right">
+              <span id="editor-doc-id-badge" class="mono-badge">ร่างใหม่</span>
+              <span id="editor-orientation-badge">A4 แนวตั้ง (210×297 mm)</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE 3: MY DOCUMENTS & FOLDERS ==================== -->
+        <section id="page-docs" class="page-section hidden">
+          <div class="docs-header-bar surface-card">
+            <div class="search-box-wrap">
+              <svg class="ico sm search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+              <input type="search" id="docs-search-input" class="field-input search-input" placeholder="ค้นหาชื่อเอกสารหรือเนื้อหาทั้งหมด..." />
+            </div>
+            <div class="docs-header-actions">
+              <button type="button" class="btn-outline sm" id="btn-new-folder">+ โฟลเดอร์</button>
+              <button type="button" class="btn-primary sm" id="btn-docs-new-doc">+ เอกสารใหม่</button>
+            </div>
+          </div>
+
+          <div id="folder-pills-bar" class="folder-pills-bar">
+            <button type="button" class="folder-pill active" data-folder-id="">ทั้งหมด</button>
+          </div>
+
+          <div id="docs-grid" class="docs-grid">
+            <div class="empty-state surface-card">
+              <div class="empty-title">กำลังโหลดเอกสาร...</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE 4: TEMPLATES LIBRARY ==================== -->
+        <section id="page-templates" class="page-section hidden">
+          <div class="section-toolbar surface-card">
+            <div id="template-category-pills" class="folder-pills-bar compact">
+              <button type="button" class="folder-pill active" data-category="">ทั้งหมด</button>
+            </div>
+            <div class="toolbar-action-group">
+              <button type="button" class="btn-primary sm" id="btn-open-upload-template">
+                <svg class="ico sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/></svg>
+                <span>อัปโหลดเอกสารตัวอย่างเป็นเทมเพลต</span>
+              </button>
+              <button type="button" class="btn-outline sm" id="btn-open-new-template">+ สร้างด้วยตนเอง</button>
+            </div>
+          </div>
+
+          <div id="templates-grid" class="templates-grid">
+            <div class="empty-state surface-card">
+              <div class="empty-title">กำลังโหลดคลังเทมเพลต...</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE 5: SYSTEM HEALTH & ADMIN ==================== -->
+        <section id="page-admin" class="page-section hidden">
+          <div class="health-section-header">
+            <div>
+              <h3 class="section-heading">สถานะระบบ 3 จุดแบบเรียลไทม์</h3>
+              <p class="card-desc">Web Backend, ฐานข้อมูล db.nutthawut.dev และ AI Gateway ai.nutthawut.dev</p>
+            </div>
+            <button type="button" class="btn-outline sm" id="btn-refresh-health">ตรวจสอบใหม่</button>
+          </div>
+
+          <div class="health-cards-grid">
+            <div class="surface-card health-card" id="health-card-backend">
+              <div class="health-card-top">
+                <span class="health-card-title">Web Backend</span>
+                <span class="status-pill" id="hc-backend-status">กำลังตรวจ...</span>
+              </div>
+              <div class="health-card-sub" id="hc-backend-detail">sarup.nutthawut.dev</div>
+              <div class="health-card-metric mono-text" id="hc-backend-latency">—</div>
+            </div>
+
+            <div class="surface-card health-card" id="health-card-db">
+              <div class="health-card-top">
+                <span class="health-card-title">Database (db.nutthawut.dev)</span>
+                <span class="status-pill" id="hc-db-status">กำลังตรวจ...</span>
+              </div>
+              <div class="health-card-sub" id="hc-db-detail">sarup_db</div>
+              <div class="health-card-metric mono-text" id="hc-db-latency">— ms</div>
+            </div>
+
+            <div class="surface-card health-card" id="health-card-ai">
+              <div class="health-card-top">
+                <span class="health-card-title">AI Gateway (ai.nutthawut.dev)</span>
+                <span class="status-pill" id="hc-ai-status">กำลังตรวจ...</span>
+              </div>
+              <div class="health-card-sub" id="hc-ai-detail">OpenAI-Compatible LLM</div>
+              <div class="health-card-metric mono-text" id="hc-ai-latency">— ms</div>
+            </div>
+          </div>
+
+          <div id="admin-only-panel" class="admin-only-panel hidden">
+            <div class="segmented-control admin-tabs" role="tablist">
+              <button type="button" class="seg-btn active" data-admin-tab="overview">สถิติและบันทึก</button>
+              <button type="button" class="seg-btn" data-admin-tab="users">ผู้ใช้งาน &amp; RBAC</button>
+              <button type="button" class="seg-btn" data-admin-tab="settings">ตั้งค่า AI Gateway</button>
+            </div>
+
+            <div id="admin-tab-overview" class="admin-tab-pane active">
+              <div class="kpi-grid">
+                <div class="surface-card kpi-card">
+                  <div class="kpi-label">ผู้ใช้งานทั้งหมด</div>
+                  <div class="kpi-value" id="kpi-users">0</div>
+                </div>
+                <div class="surface-card kpi-card">
+                  <div class="kpi-label">เอกสารทั้งหมด</div>
+                  <div class="kpi-value" id="kpi-docs">0</div>
+                </div>
+                <div class="surface-card kpi-card">
+                  <div class="kpi-label">งานสรุป AI</div>
+                  <div class="kpi-value" id="kpi-jobs">0</div>
+                </div>
+                <div class="surface-card kpi-card">
+                  <div class="kpi-label">AI Latency เฉลี่ย</div>
+                  <div class="kpi-value mono-text" id="kpi-latency">0 ms</div>
+                </div>
+              </div>
+
+              <div class="surface-card table-card">
+                <div class="card-header-row">
+                  <h4 class="card-title">บันทึกการทำงานของระบบล่าสุด</h4>
+                  <button type="button" class="btn-ghost xs" id="btn-reload-admin-overview">รีเฟรช</button>
+                </div>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>เวลา (+07)</th>
+                        <th>การกระทำ</th>
+                        <th>สถานะ</th>
+                        <th>AI Latency</th>
+                        <th>รายละเอียด</th>
+                      </tr>
+                    </thead>
+                    <tbody id="admin-logs-tbody">
+                      <tr><td colspan="5" class="muted-cell">กำลังโหลด...</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div id="admin-tab-users" class="admin-tab-pane hidden">
+              <div class="surface-card table-card">
+                <div class="card-header-row">
+                  <h4 class="card-title">จัดการผู้ใช้งานและสิทธิ์</h4>
+                  <button type="button" class="btn-ghost xs" id="btn-reload-admin-users">รีเฟรช</button>
+                </div>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>ID</th>
+                        <th>ชื่อผู้ใช้</th>
+                        <th>ชื่อแสดงผล / อีเมล</th>
+                        <th>สิทธิ์</th>
+                        <th>สถานะ</th>
+                        <th>จัดการ</th>
+                      </tr>
+                    </thead>
+                    <tbody id="admin-users-tbody">
+                      <tr><td colspan="6" class="muted-cell">กำลังโหลด...</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div id="admin-tab-settings" class="admin-tab-pane hidden">
+              <div class="surface-card">
+                <h4 class="card-title">ตั้งค่าการเชื่อมต่อ AI Gateway และโมเดล</h4>
+                <p class="card-desc">การเปลี่ยนแปลงจะมีผลทันทีกับระบบสรุปและการตรวจสอบความถูกต้อง</p>
+                <form id="admin-settings-form" class="settings-form">
+                  <div class="form-group">
+                    <label for="set-ai-base-url">AI Gateway Base URL</label>
+                    <input type="url" id="set-ai-base-url" class="field-input mono-text" placeholder="https://ai.nutthawut.dev/v1" />
+                  </div>
+                  <div class="form-group">
+                    <label for="set-ai-api-key">AI Gateway API Key</label>
+                    <input type="password" id="set-ai-api-key" class="field-input mono-text" placeholder="เว้นว่างไว้หากไม่ต้องการเปลี่ยนคีย์เดิม" autocomplete="off" />
+                    <span class="meta-hint" id="set-ai-key-hint">คีย์ปัจจุบันถูกซ่อนไว้</span>
+                  </div>
+                  <div class="form-group">
+                    <label for="set-ai-model">Default AI Model</label>
+                    <input type="text" id="set-ai-model" class="field-input mono-text" placeholder="qwen2.5:7b" />
+                  </div>
+                  <div class="form-group">
+                    <label for="set-system-prompt">Prompt สำหรับโหมด Executive (ไม่บังคับ)</label>
+                    <textarea id="set-system-prompt" class="field-textarea" rows="3" placeholder="คำสั่งพื้นฐานเพิ่มเติม..."></textarea>
+                  </div>
+                  <div class="form-actions-right">
+                    <button type="submit" class="btn-primary">บันทึกการตั้งค่า AI</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <div id="non-admin-notice" class="surface-card empty-state hidden">
+            <div class="empty-title">ส่วนจัดการผู้ดูแลระบบ</div>
+            <p class="card-desc">บัญชีผู้ใช้งานทั่วไปสามารถดูสถานะระบบ 3 จุดได้เท่านั้น</p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Minimal 5-Tab Bottom Bar (Mobile / Fold 7 <= 520px) -->
+    <nav class="mobile-bottom-bar" aria-label="เมนูมือถือ">
+      <button type="button" class="m-tab active" data-page="summarize">
+        <svg class="ico sm" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/></svg>
+        <span class="m-label">สรุป</span>
+      </button>
+      <button type="button" class="m-tab" data-page="editor">
+        <svg class="ico sm" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+        <span class="m-label">แก้ไข A4</span>
+      </button>
+      <button type="button" class="m-tab" data-page="docs">
+        <svg class="ico sm" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+        <span class="m-label">เอกสาร</span>
+      </button>
+      <button type="button" class="m-tab" data-page="templates">
+        <svg class="ico sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+        <span class="m-label">เทมเพลต</span>
+      </button>
+      <button type="button" class="m-tab" data-page="admin">
+        <svg class="ico sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span class="m-label">ระบบ</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- ==================== VERIFICATION & SOURCE DRAWER (v2) ==================== -->
+  <div id="verify-drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="verify-drawer" class="side-drawer wide hidden" aria-label="ตรวจสอบความถูกต้องและต้นฉบับ">
+    <div class="drawer-header">
+      <div class="segmented-control drawer-tabs" role="tablist">
+        <button type="button" class="seg-btn active" data-vdrawer-tab="verify">ผลตรวจคุณภาพ (Verify)</button>
+        <button type="button" class="seg-btn" data-vdrawer-tab="source">ต้นฉบับ / ถอดเสียง</button>
+      </div>
+      <button type="button" class="icon-btn sm" id="btn-close-verify-drawer" aria-label="ปิด">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <!-- Tab 1: Verification Findings -->
+    <div id="vdrawer-pane-verify" class="drawer-body">
+      <div id="verify-empty-state" class="verify-empty">
+        <p class="card-desc">เปรียบเทียบเอกสาร A4 ปัจจุบันกับข้อความต้นฉบับหรือไฟล์ถอดเสียง เพื่อตรวจหาจุดคลาดเคลื่อนและประเด็นที่ตกหล่น</p>
+        <button type="button" class="btn-primary sm" id="btn-run-verify-inside">เริ่มตรวจสอบความถูกต้อง</button>
+      </div>
+
+      <div id="verify-results-wrap" class="hidden">
+        <div class="verify-score-hero">
+          <div>
+            <div class="kpi-label">คะแนนคุณภาพรวม</div>
+            <div class="verify-total-score mono-text" id="v-score-total">—</div>
+          </div>
+          <button type="button" class="btn-outline xs" id="btn-rerun-verify">ตรวจอีกครั้ง</button>
+        </div>
+
+        <div class="score-meters">
+          <div class="score-meter-item">
+            <div class="score-meter-head">
+              <span>ความถูกต้อง (Accuracy)</span>
+              <span class="mono-text" id="v-score-acc">0%</span>
+            </div>
+            <div class="meter-track"><div class="meter-fill" id="v-bar-acc" style="width:0%"></div></div>
+          </div>
+          <div class="score-meter-item">
+            <div class="score-meter-head">
+              <span>ความครบถ้วน (Completeness)</span>
+              <span class="mono-text" id="v-score-comp">0%</span>
+            </div>
+            <div class="meter-track"><div class="meter-fill" id="v-bar-comp" style="width:0%"></div></div>
+          </div>
+          <div class="score-meter-item">
+            <div class="score-meter-head">
+              <span>ความเป็นธรรมชาติ (Naturalness)</span>
+              <span class="mono-text" id="v-score-nat">0%</span>
+            </div>
+            <div class="meter-track"><div class="meter-fill" id="v-bar-nat" style="width:0%"></div></div>
+          </div>
+        </div>
+
+        <div class="verify-refine-box">
+          <button type="button" class="btn-primary btn-full sm" id="btn-auto-refine">
+            ปรับปรุงเอกสารตามผลตรวจ (Auto-Refine)
+          </button>
+        </div>
+
+        <div id="v-section-warnings" class="verify-list-block hidden">
+          <h4 class="verify-list-title warn">จุดที่ควรระวัง / อาจคลาดเคลื่อน</h4>
+          <ul id="v-list-warnings" class="verify-list"></ul>
+        </div>
+
+        <div id="v-section-missing" class="verify-list-block hidden">
+          <h4 class="verify-list-title">ประเด็นที่ตกหล่นจากต้นฉบับ</h4>
+          <ul id="v-list-missing" class="verify-list"></ul>
+        </div>
+
+        <div id="v-section-suggestions" class="verify-list-block hidden">
+          <h4 class="verify-list-title">ข้อเสนอแนะในการปรับปรุง</h4>
+          <ul id="v-list-suggestions" class="verify-list"></ul>
+        </div>
+
+        <div id="v-section-verified" class="verify-list-block hidden">
+          <h4 class="verify-list-title ok">ประเด็นที่ตรวจสอบแล้วว่าตรงต้นฉบับ</h4>
+          <ul id="v-list-verified" class="verify-list"></ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Side-by-Side Source / Transcript -->
+    <div id="vdrawer-pane-source" class="drawer-body hidden">
+      <div class="source-drawer-bar">
+        <span class="meta-hint mono-text" id="source-drawer-meta">ต้นฉบับ</span>
+        <button type="button" class="btn-outline xs" id="btn-copy-source-text">คัดลอกต้นฉบับ</button>
+      </div>
+      <div id="source-drawer-content" class="source-drawer-content">ไม่มีข้อความต้นฉบับสำหรับเอกสารนี้</div>
+    </div>
+  </aside>
+
+  <!-- ==================== VERSIONS DRAWER ==================== -->
+  <div id="versions-drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="versions-drawer" class="side-drawer hidden" aria-label="ประวัติเวอร์ชัน">
+    <div class="drawer-header">
+      <h3>ประวัติเวอร์ชันเอกสาร</h3>
+      <button type="button" class="icon-btn sm" id="btn-close-versions" aria-label="ปิด">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="drawer-body" id="versions-list">
+      <div class="empty-mini">ยังไม่มีประวัติเวอร์ชัน</div>
+    </div>
+  </aside>
+
+  <!-- ==================== SHARE MODAL ==================== -->
+  <div id="share-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card surface-card">
+      <div class="modal-header">
+        <h3>แชร์ลิงก์เอกสารแบบอ่านอย่างเดียว</h3>
+        <button type="button" class="icon-btn sm" data-close-modal="share-modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">เปิดการแชร์สาธารณะ (Read-Only)</div>
+            <div class="toggle-sub">ผู้ที่มีลิงก์สามารถเปิดอ่านเอกสาร A4 ได้โดยไม่ต้องเข้าสู่ระบบ</div>
+          </div>
+          <label class="ios-switch">
+            <input type="checkbox" id="share-toggle-checkbox" />
+            <span class="ios-slider"></span>
+          </label>
+        </div>
+        <div id="share-link-box" class="share-link-box hidden">
+          <label for="share-url-input">ลิงก์สำหรับแชร์</label>
+          <div class="copy-row">
+            <input type="text" id="share-url-input" class="field-input mono-text" readonly />
+            <button type="button" class="btn-primary sm" id="btn-copy-share-url">คัดลอก</button>
+          </div>
+          <a id="share-open-link" href="#" target="_blank" rel="noopener" class="btn-link" style="display:inline-block; margin-top:8px;">เปิดดูหน้าแชร์สาธารณะ ↗</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== NEW FOLDER MODAL ==================== -->
+  <div id="folder-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card surface-card sm">
+      <div class="modal-header">
+        <h3>สร้างโฟลเดอร์ใหม่</h3>
+        <button type="button" class="icon-btn sm" data-close-modal="folder-modal">✕</button>
+      </div>
+      <form id="new-folder-form" class="modal-body">
+        <div class="form-group">
+          <label for="new-folder-name">ชื่อโฟลเดอร์</label>
+          <input type="text" id="new-folder-name" class="field-input" placeholder="เช่น รายงานการประชุม 2026" required />
+        </div>
+        <div class="modal-footer-btns">
+          <button type="button" class="btn-ghost sm" data-close-modal="folder-modal">ยกเลิก</button>
+          <button type="submit" class="btn-primary sm">สร้างโฟลเดอร์</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== UPLOAD REFERENCE DOCUMENT AS TEMPLATE MODAL (v2) ==================== -->
+  <div id="upload-template-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card surface-card">
+      <div class="modal-header">
+        <h3>อัปโหลดเอกสารตัวอย่างเป็นเทมเพลต</h3>
+        <button type="button" class="icon-btn sm" data-close-modal="upload-template-modal">✕</button>
+      </div>
+      <form id="upload-template-form" class="modal-body">
+        <p class="card-desc" style="margin-bottom:14px;">อัปโหลดรายงานหรือบันทึกข้อความจริง (.DOCX, .PDF, .TXT, .MD) เพื่อให้ AI จดจำโครงสร้างหัวข้อและตารางสำหรับการสรุปครั้งถัดไป</p>
+        <div class="form-group">
+          <label for="utpl-file">เลือกไฟล์เอกสารตัวอย่าง</label>
+          <input type="file" id="utpl-file" class="field-input" accept=".docx,.pdf,.txt,.md" required />
+        </div>
+        <div class="form-group">
+          <label for="utpl-name">ชื่อเทมเพลต</label>
+          <input type="text" id="utpl-name" class="field-input" placeholder="เช่น รายงานสรุปประจำเดือนบริษัท" required />
+        </div>
+        <div class="form-group">
+          <label for="utpl-category">หมวดหมู่</label>
+          <input type="text" id="utpl-category" class="field-input" value="เอกสารองค์กร" />
+        </div>
+        <div class="form-group">
+          <label for="utpl-description">คำอธิบายสั้นๆ (ไม่บังคับ)</label>
+          <input type="text" id="utpl-description" class="field-input" placeholder="อธิบายโครงสร้างหรือการใช้งาน" />
+        </div>
+        <div class="modal-footer-btns">
+          <button type="button" class="btn-ghost sm" data-close-modal="upload-template-modal">ยกเลิก</button>
+          <button type="submit" class="btn-primary sm" id="btn-utpl-submit">วิเคราะห์และบันทึกเทมเพลต</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== NEW / SAVE TEMPLATE MODAL ==================== -->
+  <div id="template-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card surface-card">
+      <div class="modal-header">
+        <h3 id="template-modal-title">สร้างเทมเพลตใหม่</h3>
+        <button type="button" class="icon-btn sm" data-close-modal="template-modal">✕</button>
+      </div>
+      <form id="template-form" class="modal-body">
+        <div class="form-group">
+          <label for="tpl-name">ชื่อเทมเพลต</label>
+          <input type="text" id="tpl-name" class="field-input" placeholder="เช่น บันทึกข้อความภายใน" required />
+        </div>
+        <div class="form-group">
+          <label for="tpl-category">หมวดหมู่</label>
+          <input type="text" id="tpl-category" class="field-input" placeholder="เช่น การประชุม, ธุรกิจ, รายงาน" value="ทั่วไป" />
+        </div>
+        <div class="form-group">
+          <label for="tpl-description">คำอธิบายสั้นๆ</label>
+          <input type="text" id="tpl-description" class="field-input" placeholder="อธิบายการใช้งานเทมเพลตนี้" />
+        </div>
+        <div class="form-group">
+          <label for="tpl-html">เนื้อหา HTML (รองรับ {{date}}, {{author}}, {{title}})</label>
+          <textarea id="tpl-html" class="field-textarea mono-text" rows="6" placeholder="<h1>{{title}}</h1><p>วันที่: {{date}} | ผู้จัดทำ: {{author}}</p>" required></textarea>
+        </div>
+        <div class="modal-footer-btns">
+          <button type="button" class="btn-ghost sm" data-close-modal="template-modal">ยกเลิก</button>
+          <button type="submit" class="btn-primary sm">บันทึกเทมเพลต</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== CHANGE PASSWORD MODAL ==================== -->
+  <div id="password-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card surface-card sm">
+      <div class="modal-header">
+        <h3>เปลี่ยนรหัสผ่าน</h3>
+        <button type="button" class="icon-btn sm" data-close-modal="password-modal">✕</button>
+      </div>
+      <form id="change-password-form" class="modal-body">
+        <div class="form-group">
+          <label for="cp-current">รหัสผ่านปัจจุบัน</label>
+          <input type="password" id="cp-current" class="field-input" required />
+        </div>
+        <div class="form-group">
+          <label for="cp-new">รหัสผ่านใหม่ (อย่างน้อย 6 ตัวอักษร)</label>
+          <input type="password" id="cp-new" class="field-input" minlength="6" required />
+        </div>
+        <div id="cp-error" class="form-error hidden"></div>
+        <div class="modal-footer-btns">
+          <button type="button" class="btn-ghost sm" data-close-modal="password-modal">ยกเลิก</button>
+          <button type="submit" class="btn-primary sm">บันทึกรหัสผ่านใหม่</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=3"></script>
+</body>
+</html>

@@ -1,0 +1,1915 @@
+import html as html_lib
+import re
+import secrets
+import time
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import quote
+
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from app.ai_client import (
+    ASSIST_PROMPTS,
+    build_summary_system_prompt,
+    call_ai_chat,
+    check_ai_gateway_health,
+    ensure_poonphol_structure,
+    extract_template_html_from_upload,
+    extract_text_from_upload,
+    extract_text_from_url,
+    extract_title_from_html,
+    get_effective_ai_config,
+    html_to_docx_bytes,
+    html_to_markdown,
+    html_to_plain_text,
+    is_poonphol_template,
+    markdown_to_clean_html,
+    refine_document_with_findings,
+    smart_summarize_text,
+    verify_summary_quality,
+)
+from app.audio_engine import transcribe_audio_file_async
+from app.config import APP_VERSION, COOKIE_NAME
+from app.database import (
+    PRIMARY_CORPORATE_MEMO_NAME,
+    SECONDARY_CORPORATE_REPORT_NAME,
+    check_db_health,
+    get_all_settings,
+    get_db,
+    init_db,
+    log_system_event,
+    now_dt,
+    now_str,
+    now_thai_date_str,
+    set_setting,
+)
+from app.security import (
+    clear_auth_cookie,
+    create_access_token,
+    decode_access_token,
+    hash_password,
+    set_auth_cookie,
+    verify_password,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(
+    title="Sarup AI — Smart Summarizer & Online Document Workspace",
+    version=APP_VERSION,
+    lifespan=lifespan,
+)
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Models
+# ---------------------------------------------------------------------------
+class RegisterPayload(BaseModel):
+    username: str = Field(..., min_length=3, max_length=64)
+    password: str = Field(..., min_length=6, max_length=128)
+    email: str = Field("", max_length=255)
+    display_name: str = Field("", max_length=255)
+
+
+class LoginPayload(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordPayload(BaseModel):
+    current_password: str
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
+class FolderCreatePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    parent_id: Optional[int] = None
+
+
+class FolderUpdatePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+
+
+class DocumentCreatePayload(BaseModel):
+    title: str = Field("เอกสารไม่มีชื่อ", max_length=500)
+    content_html: str = Field("<p></p>")
+    folder_id: Optional[int] = None
+    source_type: str = Field("manual", max_length=32)
+    tags: str = Field("", max_length=500)
+    page_orientation: str = Field("portrait", max_length=16)
+
+
+class DocumentUpdatePayload(BaseModel):
+    title: Optional[str] = Field(None, max_length=500)
+    content_html: Optional[str] = None
+    folder_id: Optional[int] = None
+    clear_folder: bool = False
+    tags: Optional[str] = Field(None, max_length=500)
+    page_orientation: Optional[str] = Field(None, max_length=16)
+    create_version: bool = False
+
+
+class SharePayload(BaseModel):
+    is_shared: bool = True
+    expires_days: Optional[int] = Field(None, ge=1, le=365)
+
+
+class TemplateCreatePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    category: str = Field("General", max_length=64)
+    description: str = Field("", max_length=1000)
+    content_html: str = Field(..., min_length=1)
+    is_global: bool = False
+
+
+class AiAssistPayload(BaseModel):
+    action: str = Field(..., max_length=32)
+    text: str = Field(..., min_length=1)
+    custom_prompt: Optional[str] = ""
+    model: Optional[str] = None
+
+
+class VerifyDocumentPayload(BaseModel):
+    source_text: Optional[str] = None
+    model: Optional[str] = None
+
+
+class RefineDocumentPayload(BaseModel):
+    missing_points: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    source_text: Optional[str] = None
+    template_id: Optional[int] = None
+    tone: str = Field("human_natural", max_length=32)
+    detail_level: str = Field("deep", max_length=32)
+    model: Optional[str] = None
+
+
+class AdminUserPatchPayload(BaseModel):
+    role: Optional[str] = None
+    is_active: Optional[bool] = None
+    display_name: Optional[str] = None
+    new_password: Optional[str] = Field(None, min_length=6, max_length=128)
+
+
+class AdminSettingsPatchPayload(BaseModel):
+    ai_base_url: Optional[str] = None
+    ai_api_key: Optional[str] = None
+    ai_model: Optional[str] = None
+    prompt_executive: Optional[str] = None
+    prompt_bullets: Optional[str] = None
+    prompt_meeting: Optional[str] = None
+    prompt_custom: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Auth & Serialization Helpers
+# ---------------------------------------------------------------------------
+def _serialize_user(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "username": row["username"],
+        "email": row.get("email") or "",
+        "display_name": row.get("display_name") or row["username"],
+        "role": row.get("role") or "user",
+        "is_active": bool(row.get("is_active", 1)),
+        "created_at": row.get("created_at") or "",
+        "updated_at": row.get("updated_at") or "",
+    }
+
+
+def _extract_token(request: Request) -> Optional[str]:
+    cookie_token = request.cookies.get(COOKIE_NAME)
+    if cookie_token:
+        return cookie_token
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return None
+
+
+def get_current_user(request: Request) -> dict[str, Any]:
+    token = _extract_token(request)
+    if not token:
+        raise HTTPException(status_code=401, detail="กรุณาเข้าสู่ระบบก่อนใช้งาน")
+    payload = decode_access_token(token)
+    if not payload or not payload.get("sub"):
+        raise HTTPException(status_code=401, detail="เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่")
+    try:
+        user_id = int(payload["sub"])
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="โทเคนไม่ถูกต้อง")
+
+    with get_db() as db:
+        user = db.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
+    if not user or not bool(user.get("is_active", 1)):
+        raise HTTPException(status_code=401, detail="บัญชีผู้ใช้ถูกระงับหรือไม่พบในระบบ")
+    return _serialize_user(user)
+
+
+def require_admin(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="ต้องใช้สิทธิ์ผู้ดูแลระบบ (Admin)")
+    return user
+
+
+def _normalize_orientation(val: Optional[str]) -> str:
+    return "landscape" if (val or "").strip().lower() == "landscape" else "portrait"
+
+
+def _serialize_doc(
+    row: dict[str, Any],
+    source_job: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    doc = {
+        "id": int(row["id"]),
+        "user_id": int(row["user_id"]),
+        "folder_id": int(row["folder_id"]) if row.get("folder_id") is not None else None,
+        "title": row.get("title") or "เอกสารไม่มีชื่อ",
+        "content_html": row.get("content_html") or "",
+        "content_text": row.get("content_text") or "",
+        "source_type": row.get("source_type") or "manual",
+        "tags": row.get("tags") or "",
+        "page_orientation": row.get("page_orientation") or "portrait",
+        "is_shared": bool(row.get("is_shared", 0)),
+        "share_token": row.get("share_token"),
+        "share_expires_at": row.get("share_expires_at"),
+        "created_at": row.get("created_at") or "",
+        "updated_at": row.get("updated_at") or "",
+    }
+    if source_job is not None:
+        raw_src = (source_job.get("transcript_text") or "").strip() or (source_job.get("input_preview") or "").strip()
+        doc["source_text"] = raw_src
+        doc["transcript_text"] = raw_src
+        doc["summary_meta"] = {
+            "job_id": int(source_job["id"]),
+            "source_type": source_job.get("source_type") or "",
+            "mode": source_job.get("mode") or "",
+            "model_name": source_job.get("model_name") or "",
+            "duration_sec": float(source_job.get("duration_sec") or 0),
+            "created_at": source_job.get("created_at") or "",
+        }
+    return doc
+
+
+def _safe_filename(title: str, ext: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (title or "document").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")[:100]
+    if not cleaned:
+        cleaned = "sarup_document"
+    return f"{cleaned}.{ext}"
+
+
+def _content_disposition(filename: str) -> str:
+    ascii_fallback = re.sub(r"[^\x20-\x7E]", "_", filename)
+    ascii_fallback = ascii_fallback.replace('"', "")
+    if not ascii_fallback.strip("_."):
+        ext = filename.rsplit(".", 1)[-1] if "." in filename else "bin"
+        ascii_fallback = f"sarup_document.{ext}"
+    encoded = quote(filename, safe="")
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
+def _load_accessible_template(db: Any, template_id: Optional[int], user_id: int) -> Optional[dict[str, Any]]:
+    if not template_id:
+        return None
+    return db.fetchone(
+        "SELECT id, name, content_html FROM templates WHERE id = ? AND (is_global = 1 OR created_by = ?)",
+        (template_id, user_id),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Health Check (3-Point)
+# ---------------------------------------------------------------------------
+@app.get("/api/health")
+async def api_health():
+    db_check = check_db_health()
+    ai_check = await check_ai_gateway_health()
+    overall_ok = bool(db_check["ok"] and ai_check["ok"])
+    return {
+        "ok": overall_ok,
+        "status": "ok" if overall_ok else "degraded",
+        "timestamp": now_str(),
+        "checks": {
+            "backend": {
+                "ok": True,
+                "status": "ok",
+                "version": APP_VERSION,
+            },
+            "database": db_check,
+            "ai_gateway": ai_check,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Auth Endpoints
+# ---------------------------------------------------------------------------
+@app.post("/api/auth/register")
+def api_register(payload: RegisterPayload, request: Request, response: Response):
+    username = payload.username.strip()
+    if not re.match(r"^[A-Za-z0-9_.-]{3,64}$", username):
+        raise HTTPException(
+            status_code=400,
+            detail="ชื่อผู้ใช้ต้องประกอบด้วยตัวอักษรภาษาอังกฤษ ตัวเลข หรือ _ . - (3-64 ตัวอักษร)",
+        )
+    now = now_str()
+    display_name = payload.display_name.strip() or username
+    email = payload.email.strip()
+
+    with get_db() as db:
+        existing = db.fetchone("SELECT id FROM users WHERE username = ?", (username,))
+        if existing:
+            raise HTTPException(status_code=409, detail="ชื่อผู้ใช้นี้มีอยู่ในระบบแล้ว")
+        user_id = db.insert(
+            """
+            INSERT INTO users (username, email, display_name, password_hash, role, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'user', 1, ?, ?)
+            """,
+            (username, email, display_name, hash_password(payload.password), now, now),
+        )
+        user_row = db.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
+
+    token = create_access_token(user_id, username, "user")
+    set_auth_cookie(response, token, request)
+    log_system_event(user_id, "auth.register", 200, details=f"User registered: {username}")
+    return {"ok": True, "user": _serialize_user(user_row)}
+
+
+@app.post("/api/auth/login")
+def api_login(payload: LoginPayload, request: Request, response: Response):
+    username = payload.username.strip()
+    with get_db() as db:
+        user_row = db.fetchone("SELECT * FROM users WHERE username = ?", (username,))
+
+    if not user_row or not verify_password(payload.password, user_row["password_hash"]):
+        log_system_event(None, "auth.login_failed", 401, details=f"Failed login for {username}")
+        raise HTTPException(status_code=401, detail="ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
+
+    if not bool(user_row.get("is_active", 1)):
+        raise HTTPException(status_code=403, detail="บัญชีนี้ถูกระงับการใช้งาน")
+
+    user = _serialize_user(user_row)
+    token = create_access_token(user["id"], user["username"], user["role"])
+    set_auth_cookie(response, token, request)
+    log_system_event(user["id"], "auth.login", 200, details=f"Login: {username}")
+    return {"ok": True, "user": user}
+
+
+@app.post("/api/auth/logout")
+def api_logout(response: Response):
+    clear_auth_cookie(response)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def api_me(user: dict[str, Any] = Depends(get_current_user)):
+    return {"ok": True, "user": user}
+
+
+@app.post("/api/auth/change-password")
+def api_change_password(
+    payload: ChangePasswordPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        row = db.fetchone("SELECT password_hash FROM users WHERE id = ?", (user["id"],))
+        if not row or not verify_password(payload.current_password, row["password_hash"]):
+            raise HTTPException(status_code=400, detail="รหัสผ่านปัจจุบันไม่ถูกต้อง")
+        db.execute(
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+            (hash_password(payload.new_password), now_str(), user["id"]),
+        )
+    log_system_event(user["id"], "auth.change_password", 200, details="Password updated")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Audio Transcription Endpoint
+# ---------------------------------------------------------------------------
+@app.post("/api/audio/transcribe")
+async def api_audio_transcribe(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    form = await request.form()
+    upload = form.get("file")
+    language = str(form.get("language") or "auto").strip().lower()
+
+    if upload is None or not hasattr(upload, "read"):
+        raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์เสียง (file)")
+
+    filename = getattr(upload, "filename", "") or "recording.mp3"
+    data = await upload.read()
+    t0 = time.perf_counter()
+
+    try:
+        result = await transcribe_audio_file_async(filename, data, language=language)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        log_system_event(user["id"], "audio.transcribe.failed", 500, details=str(exc))
+        raise HTTPException(status_code=500, detail=f"ไม่สามารถถอดเสียงได้: {exc}")
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    log_system_event(
+        user["id"],
+        "audio.transcribe",
+        200,
+        ai_latency_ms=elapsed_ms,
+        details=f"file={filename} lang={result['language']} dur={result['duration_sec']}s",
+    )
+    return {"ok": True, **result}
+
+
+# ---------------------------------------------------------------------------
+# AI Summarizer & Assistant Endpoints
+# ---------------------------------------------------------------------------
+@app.post("/api/summarize")
+async def api_summarize(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    content_type = (request.headers.get("content-type") or "").lower()
+    source_type = "text"
+    mode = "executive"
+    detail_level = "deep"
+    tone = "human_natural"
+    language = "auto"
+    text_input = ""
+    url_input = ""
+    transcript_input = ""
+    custom_prompt = ""
+    title_input = ""
+    folder_id: Optional[int] = None
+    template_id: Optional[int] = None
+    model_override: Optional[str] = None
+    uploaded_filename = ""
+    uploaded_bytes: Optional[bytes] = None
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        source_type = str(form.get("source_type") or "text").strip().lower()
+        mode = str(form.get("mode") or "executive").strip().lower()
+        detail_level = str(form.get("detail_level") or "deep").strip().lower()
+        tone = str(form.get("tone") or "human_natural").strip().lower()
+        language = str(form.get("language") or "auto").strip().lower()
+        text_input = str(form.get("text") or "").strip()
+        url_input = str(form.get("url") or "").strip()
+        transcript_input = str(form.get("transcript") or "").strip()
+        custom_prompt = str(form.get("custom_prompt") or "").strip()
+        title_input = str(form.get("title") or "").strip()
+        model_override = str(form.get("model") or "").strip() or None
+
+        raw_fid = str(form.get("folder_id") or "").strip()
+        if raw_fid.isdigit():
+            folder_id = int(raw_fid)
+        raw_tid = str(form.get("template_id") or "").strip()
+        if raw_tid.isdigit():
+            template_id = int(raw_tid)
+
+        upload = form.get("file")
+        if upload is not None and hasattr(upload, "read"):
+            uploaded_filename = getattr(upload, "filename", "") or ""
+            uploaded_bytes = await upload.read()
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบคำขอไม่ถูกต้อง (รองรับ JSON หรือ Multipart)")
+        source_type = str(body.get("source_type") or "text").strip().lower()
+        mode = str(body.get("mode") or "executive").strip().lower()
+        detail_level = str(body.get("detail_level") or "deep").strip().lower()
+        tone = str(body.get("tone") or "human_natural").strip().lower()
+        language = str(body.get("language") or "auto").strip().lower()
+        text_input = str(body.get("text") or "").strip()
+        url_input = str(body.get("url") or "").strip()
+        transcript_input = str(body.get("transcript") or "").strip()
+        custom_prompt = str(body.get("custom_prompt") or "").strip()
+        title_input = str(body.get("title") or "").strip()
+        model_override = str(body.get("model") or "").strip() or None
+
+        if body.get("folder_id") not in (None, "", 0, "0"):
+            try:
+                folder_id = int(body["folder_id"])
+            except (TypeError, ValueError):
+                folder_id = None
+        if body.get("template_id") not in (None, "", 0, "0"):
+            try:
+                template_id = int(body["template_id"])
+            except (TypeError, ValueError):
+                template_id = None
+
+    if source_type not in ("text", "file", "url", "audio"):
+        raise HTTPException(status_code=400, detail="source_type ต้องเป็น text, file, url หรือ audio")
+    if mode not in ("executive", "bullets", "meeting", "custom"):
+        mode = "executive"
+    if detail_level not in ("concise", "standard", "deep"):
+        detail_level = "deep"
+    if tone not in ("human_natural", "corporate_memo", "executive", "team", "academic"):
+        tone = "human_natural"
+
+    extracted_text = ""
+    fallback_title = title_input
+    transcript_meta: Optional[dict[str, Any]] = None
+    t_start = time.perf_counter()
+
+    try:
+        if source_type == "text":
+            extracted_text = text_input or transcript_input
+            if not extracted_text:
+                raise ValueError("กรุณาวางข้อความที่ต้องการสรุป")
+            if not fallback_title:
+                fallback_title = "บทสรุปจากข้อความ"
+        elif source_type == "file":
+            if not uploaded_bytes or not uploaded_filename:
+                raise ValueError("กรุณาอัปโหลดไฟล์ (.pdf, .docx, .txt, .md)")
+            extracted_text = extract_text_from_upload(uploaded_filename, uploaded_bytes)
+            if not extracted_text:
+                raise ValueError("ไม่สามารถดึงข้อความจากไฟล์นี้ได้ (ไฟล์อาจว่างหรือเป็นภาพสแกน)")
+            if not fallback_title:
+                fallback_title = f"สรุปไฟล์: {Path(uploaded_filename).stem}"
+        elif source_type == "url":
+            if not url_input:
+                raise ValueError("กรุณาระบุ URL ที่ต้องการสรุป")
+            extracted_text, page_title = await extract_text_from_url(url_input)
+            if not extracted_text:
+                raise ValueError("ไม่พบเนื้อหาข้อความที่สามารถสรุปได้จาก URL นี้")
+            if not fallback_title:
+                fallback_title = f"สรุปเว็บ: {page_title}" if page_title else "สรุปเนื้อหาจากเว็บไซต์"
+        elif source_type == "audio":
+            if uploaded_bytes and uploaded_filename:
+                tr = await transcribe_audio_file_async(uploaded_filename, uploaded_bytes, language=language)
+                extracted_text = tr["transcript"]
+                transcript_meta = {
+                    "language": tr["language"],
+                    "duration_sec": tr["duration_sec"],
+                    "segments_count": len(tr["segments"]),
+                }
+                if not extracted_text:
+                    raise ValueError("ไม่พบเสียงพูดในไฟล์เสียงที่อัปโหลด")
+                if not fallback_title:
+                    fallback_title = f"สรุปเสียง: {Path(uploaded_filename).stem}"
+            else:
+                extracted_text = transcript_input or text_input
+                if not extracted_text:
+                    raise ValueError("กรุณาอัปโหลดไฟล์เสียงหรือบันทึกเสียงพูดก่อนสรุป")
+                if not fallback_title:
+                    fallback_title = "สรุปบันทึกเสียงการประชุม"
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"ไม่สามารถดึงเนื้อหาต้นฉบับได้: {exc}")
+
+    # Load optional template for template-guided generation
+    tpl_html: Optional[str] = None
+    tpl_name: Optional[str] = None
+    if template_id:
+        with get_db() as db:
+            tpl_row = _load_accessible_template(db, template_id, user["id"])
+        if tpl_row:
+            tpl_html = tpl_row.get("content_html") or None
+            tpl_name = tpl_row.get("name") or None
+
+    stored_source = extracted_text[:100_000]
+    input_preview = re.sub(r"\s+", " ", extracted_text).strip()[:300]
+
+    cfg = get_effective_ai_config()
+    date_th = now_thai_date_str()
+    author_name = user.get("display_name") or user.get("username") or "ผู้จัดทำเอกสาร"
+    use_poonphol = is_poonphol_template(tpl_name, tpl_html) or (tone == "corporate_memo")
+    is_dual_sign = bool(tpl_html and "corp-sign-dual" in tpl_html)
+
+    system_prompt = build_summary_system_prompt(
+        mode=mode,
+        detail_level=detail_level,
+        tone=tone,
+        custom_prompt=custom_prompt,
+        template_html=tpl_html,
+        template_name=tpl_name,
+        cfg=cfg,
+        date_th=date_th,
+        author=author_name,
+    )
+
+    try:
+        ai_res = await smart_summarize_text(
+            extracted_text[:45_000],
+            system_prompt=system_prompt,
+            model=model_override,
+        )
+    except Exception as exc:
+        duration_sec = round(time.perf_counter() - t_start, 2)
+        with get_db() as db:
+            db.insert(
+                """
+                INSERT INTO summary_jobs
+                    (user_id, document_id, source_type, input_preview, transcript_text, mode, prompt_used, model_name, status, duration_sec, error_msg, created_at)
+                VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'failed', ?, ?, ?)
+                """,
+                (
+                    user["id"],
+                    source_type,
+                    input_preview,
+                    stored_source,
+                    mode,
+                    system_prompt[:1500],
+                    model_override or cfg["model"],
+                    duration_sec,
+                    str(exc)[:1000],
+                    now_str(),
+                ),
+            )
+        log_system_event(user["id"], "ai.summarize.failed", 502, details=str(exc))
+        raise HTTPException(status_code=502, detail=f"AI Gateway ไม่สามารถสรุปเนื้อหาได้: {exc}")
+
+    summary_html = markdown_to_clean_html(ai_res["content"])
+    doc_title = title_input or extract_title_from_html(summary_html, fallback=fallback_title)
+    if use_poonphol:
+        summary_html = ensure_poonphol_structure(
+            summary_html,
+            title=doc_title,
+            author=author_name,
+            date_th=date_th,
+            is_dual_sign=is_dual_sign,
+        )
+    summary_text = html_to_plain_text(summary_html)
+    ai_latency_ms = ai_res["latency_ms"]
+    model_used = ai_res["model_used"]
+    duration_sec = round(time.perf_counter() - t_start, 2)
+    now = now_str()
+
+    with get_db() as db:
+        if folder_id is not None:
+            f_row = db.fetchone(
+                "SELECT id FROM folders WHERE id = ? AND user_id = ?",
+                (folder_id, user["id"]),
+            )
+            if not f_row:
+                folder_id = None
+
+        doc_id = db.insert(
+            """
+            INSERT INTO documents
+                (user_id, folder_id, title, content_html, content_text, source_type, tags, page_orientation, is_shared, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'portrait', 0, ?, ?)
+            """,
+            (
+                user["id"],
+                folder_id,
+                doc_title,
+                summary_html,
+                summary_text,
+                source_type,
+                mode,
+                now,
+                now,
+            ),
+        )
+        db.insert(
+            """
+            INSERT INTO document_versions (document_id, version_number, title, content_html, created_at)
+            VALUES (?, 1, ?, ?, ?)
+            """,
+            (doc_id, doc_title, summary_html, now),
+        )
+        job_id = db.insert(
+            """
+            INSERT INTO summary_jobs
+                (user_id, document_id, source_type, input_preview, transcript_text, mode, prompt_used, model_name, status, duration_sec, error_msg, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, '', ?)
+            """,
+            (
+                user["id"],
+                doc_id,
+                source_type,
+                input_preview,
+                stored_source,
+                mode,
+                system_prompt[:1500],
+                model_used,
+                duration_sec,
+                now,
+            ),
+        )
+        doc_row = db.fetchone("SELECT * FROM documents WHERE id = ?", (doc_id,))
+        job_row = db.fetchone("SELECT * FROM summary_jobs WHERE id = ?", (job_id,))
+
+    log_system_event(
+        user["id"],
+        "ai.summarize",
+        200,
+        ai_latency_ms=ai_latency_ms,
+        details=f"doc_id={doc_id} source={source_type} mode={mode} detail={detail_level} tone={tone} tpl={template_id or 0} model={model_used}",
+    )
+
+    resp_payload: dict[str, Any] = {
+        "ok": True,
+        "document": _serialize_doc(doc_row, source_job=job_row),
+        "job": job_row,
+        "ai_latency_ms": ai_latency_ms,
+    }
+    if transcript_meta:
+        resp_payload["transcript_meta"] = transcript_meta
+    return resp_payload
+
+
+@app.post("/api/ai/assist")
+async def api_ai_assist(
+    payload: AiAssistPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    action = payload.action.strip().lower()
+    if action not in ASSIST_PROMPTS:
+        raise HTTPException(
+            status_code=400,
+            detail="action ไม่ถูกต้อง (รองรับ formal, expand, shorten, translate_en, translate_th, action_items, custom)",
+        )
+    instruction = ASSIST_PROMPTS[action]
+    if action == "custom":
+        cp = (payload.custom_prompt or "").strip()
+        if not cp:
+            raise HTTPException(status_code=400, detail="กรุณาระบุคำสั่ง custom_prompt")
+        instruction = f"{instruction}\nคำสั่ง: {cp}"
+    elif payload.custom_prompt:
+        instruction = f"{instruction}\nเพิ่มเติม: {payload.custom_prompt.strip()}"
+
+    messages = [
+        {"role": "system", "content": instruction},
+        {"role": "user", "content": payload.text[:24_000]},
+    ]
+    try:
+        ai_res = await call_ai_chat(messages, model=payload.model)
+    except Exception as exc:
+        log_system_event(user["id"], "ai.assist.failed", 502, details=f"action={action} err={exc}")
+        raise HTTPException(status_code=502, detail=f"AI Assistant ไม่สามารถประมวลผลได้: {exc}")
+
+    result_html = markdown_to_clean_html(ai_res["content"])
+    result_text = html_to_plain_text(result_html)
+    log_system_event(
+        user["id"],
+        f"ai.assist.{action}",
+        200,
+        ai_latency_ms=ai_res["latency_ms"],
+        details=f"model={ai_res['model_used']}",
+    )
+    return {
+        "ok": True,
+        "result_html": result_html,
+        "result_text": result_text,
+        "model_used": ai_res["model_used"],
+        "ai_latency_ms": ai_res["latency_ms"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Folders Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/folders")
+def api_list_folders(user: dict[str, Any] = Depends(get_current_user)):
+    with get_db() as db:
+        rows = db.fetchall(
+            """
+            SELECT f.id, f.user_id, f.name, f.parent_id, f.created_at,
+                   (SELECT COUNT(*) FROM documents d WHERE d.folder_id = f.id AND d.user_id = f.user_id) AS doc_count
+            FROM folders f
+            WHERE f.user_id = ?
+            ORDER BY f.name ASC
+            """,
+            (user["id"],),
+        )
+    return {"ok": True, "folders": rows}
+
+
+@app.post("/api/folders")
+def api_create_folder(
+    payload: FolderCreatePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="กรุณาระบุชื่อโฟลเดอร์")
+    now = now_str()
+    with get_db() as db:
+        fid = db.insert(
+            "INSERT INTO folders (user_id, name, parent_id, created_at) VALUES (?, ?, ?, ?)",
+            (user["id"], name, payload.parent_id, now),
+        )
+        folder = db.fetchone("SELECT * FROM folders WHERE id = ?", (fid,))
+    folder["doc_count"] = 0
+    return {"ok": True, "folder": folder}
+
+
+@app.put("/api/folders/{folder_id}")
+def api_update_folder(
+    folder_id: int,
+    payload: FolderUpdatePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    name = payload.name.strip()
+    with get_db() as db:
+        row = db.fetchone("SELECT id FROM folders WHERE id = ? AND user_id = ?", (folder_id, user["id"]))
+        if not row:
+            raise HTTPException(status_code=404, detail="ไม่พบโฟลเดอร์")
+        db.execute("UPDATE folders SET name = ? WHERE id = ?", (name, folder_id))
+        updated = db.fetchone("SELECT * FROM folders WHERE id = ?", (folder_id,))
+    return {"ok": True, "folder": updated}
+
+
+@app.delete("/api/folders/{folder_id}")
+def api_delete_folder(
+    folder_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        row = db.fetchone("SELECT id FROM folders WHERE id = ? AND user_id = ?", (folder_id, user["id"]))
+        if not row:
+            raise HTTPException(status_code=404, detail="ไม่พบโฟลเดอร์")
+        db.execute(
+            "UPDATE documents SET folder_id = NULL WHERE folder_id = ? AND user_id = ?",
+            (folder_id, user["id"]),
+        )
+        db.execute("DELETE FROM folders WHERE id = ? AND user_id = ?", (folder_id, user["id"]))
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Documents, Versions, Verify & Refine Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/documents")
+def api_list_documents(
+    folder_id: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    tag: Optional[str] = Query(None),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    clauses = ["user_id = ?"]
+    params: list[Any] = [user["id"]]
+
+    if folder_id is not None and folder_id.strip() != "":
+        if folder_id.strip().lower() in ("none", "null", "unfiled"):
+            clauses.append("folder_id IS NULL")
+        elif folder_id.strip().isdigit():
+            clauses.append("folder_id = ?")
+            params.append(int(folder_id.strip()))
+
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        clauses.append("(title LIKE ? OR content_text LIKE ? OR tags LIKE ?)")
+        params.extend([like, like, like])
+
+    if tag and tag.strip():
+        clauses.append("tags LIKE ?")
+        params.append(f"%{tag.strip()}%")
+
+    where_sql = " AND ".join(clauses)
+    with get_db() as db:
+        rows = db.fetchall(
+            f"SELECT * FROM documents WHERE {where_sql} ORDER BY updated_at DESC, id DESC",
+            tuple(params),
+        )
+    return {"ok": True, "documents": [_serialize_doc(r) for r in rows]}
+
+
+@app.post("/api/documents")
+def api_create_document(
+    payload: DocumentCreatePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    now = now_str()
+    title = (payload.title or "เอกสารไม่มีชื่อ").strip()
+    content_html = payload.content_html or "<p></p>"
+    content_text = html_to_plain_text(content_html)
+    orientation = _normalize_orientation(payload.page_orientation)
+
+    with get_db() as db:
+        folder_id = payload.folder_id
+        if folder_id is not None:
+            f_row = db.fetchone("SELECT id FROM folders WHERE id = ? AND user_id = ?", (folder_id, user["id"]))
+            if not f_row:
+                folder_id = None
+
+        doc_id = db.insert(
+            """
+            INSERT INTO documents
+                (user_id, folder_id, title, content_html, content_text, source_type, tags, page_orientation, is_shared, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (
+                user["id"],
+                folder_id,
+                title,
+                content_html,
+                content_text,
+                payload.source_type or "manual",
+                payload.tags or "",
+                orientation,
+                now,
+                now,
+            ),
+        )
+        db.insert(
+            """
+            INSERT INTO document_versions (document_id, version_number, title, content_html, created_at)
+            VALUES (?, 1, ?, ?, ?)
+            """,
+            (doc_id, title, content_html, now),
+        )
+        doc_row = db.fetchone("SELECT * FROM documents WHERE id = ?", (doc_id,))
+
+    return {"ok": True, "document": _serialize_doc(doc_row)}
+
+
+@app.get("/api/documents/{doc_id}")
+def api_get_document(
+    doc_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        row = db.fetchone("SELECT * FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+        if not row:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+        job_row = db.fetchone(
+            """
+            SELECT id, source_type, input_preview, transcript_text, mode, model_name, duration_sec, created_at
+            FROM summary_jobs
+            WHERE document_id = ? AND user_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (doc_id, user["id"]),
+        )
+    doc = _serialize_doc(row, source_job=job_row)
+    if "source_text" not in doc:
+        doc["source_text"] = ""
+        doc["transcript_text"] = ""
+    return {"ok": True, "document": doc}
+
+
+@app.put("/api/documents/{doc_id}")
+def api_update_document(
+    doc_id: int,
+    payload: DocumentUpdatePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    now = now_str()
+    with get_db() as db:
+        existing = db.fetchone("SELECT * FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+        if not existing:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+
+        new_title = payload.title.strip() if payload.title is not None else existing["title"]
+        new_html = payload.content_html if payload.content_html is not None else existing["content_html"]
+        new_text = html_to_plain_text(new_html)
+        new_tags = payload.tags if payload.tags is not None else existing["tags"]
+        new_orient = (
+            _normalize_orientation(payload.page_orientation)
+            if payload.page_orientation is not None
+            else existing["page_orientation"]
+        )
+
+        new_folder_id = existing["folder_id"]
+        if payload.clear_folder:
+            new_folder_id = None
+        elif payload.folder_id is not None:
+            f_row = db.fetchone(
+                "SELECT id FROM folders WHERE id = ? AND user_id = ?",
+                (payload.folder_id, user["id"]),
+            )
+            new_folder_id = payload.folder_id if f_row else None
+
+        db.execute(
+            """
+            UPDATE documents
+            SET title = ?, content_html = ?, content_text = ?, folder_id = ?, tags = ?, page_orientation = ?, updated_at = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (new_title, new_html, new_text, new_folder_id, new_tags, new_orient, now, doc_id, user["id"]),
+        )
+
+        if payload.create_version:
+            max_row = db.fetchone(
+                "SELECT MAX(version_number) AS max_ver FROM document_versions WHERE document_id = ?",
+                (doc_id,),
+            )
+            next_ver = int((max_row or {}).get("max_ver") or 0) + 1
+            db.insert(
+                """
+                INSERT INTO document_versions (document_id, version_number, title, content_html, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (doc_id, next_ver, new_title, new_html, now),
+            )
+
+        updated = db.fetchone("SELECT * FROM documents WHERE id = ?", (doc_id,))
+
+    return {"ok": True, "document": _serialize_doc(updated)}
+
+
+@app.delete("/api/documents/{doc_id}")
+def api_delete_document(
+    doc_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        existing = db.fetchone("SELECT id FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+        if not existing:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+        db.execute("DELETE FROM document_versions WHERE document_id = ?", (doc_id,))
+        db.execute("UPDATE summary_jobs SET document_id = NULL WHERE document_id = ?", (doc_id,))
+        db.execute("DELETE FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+    return {"ok": True}
+
+
+@app.post("/api/documents/{doc_id}/verify")
+async def api_verify_document(
+    doc_id: int,
+    payload: Optional[VerifyDocumentPayload] = Body(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        doc = db.fetchone("SELECT * FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+        if not doc:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+        job = db.fetchone(
+            """
+            SELECT transcript_text, input_preview
+            FROM summary_jobs
+            WHERE document_id = ? AND user_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (doc_id, user["id"]),
+        )
+
+    source_text = ""
+    if payload and payload.source_text and payload.source_text.strip():
+        source_text = payload.source_text.strip()
+    elif job:
+        source_text = (job.get("transcript_text") or "").strip() or (job.get("input_preview") or "").strip()
+
+    doc_text = (doc.get("content_text") or "").strip() or html_to_plain_text(doc.get("content_html") or "")
+    if not doc_text:
+        raise HTTPException(status_code=400, detail="เอกสารยังไม่มีเนื้อหาให้ตรวจสอบ")
+
+    try:
+        res = await verify_summary_quality(
+            doc_title=doc.get("title") or "เอกสาร",
+            doc_text=doc_text,
+            source_text=source_text,
+            model=payload.model if payload else None,
+        )
+    except Exception as exc:
+        log_system_event(user["id"], "doc.verify.failed", 502, details=f"doc_id={doc_id} err={exc}")
+        raise HTTPException(status_code=502, detail=f"ไม่สามารถตรวจสอบเอกสารได้: {exc}")
+
+    log_system_event(
+        user["id"],
+        "doc.verify",
+        200,
+        ai_latency_ms=res["ai_latency_ms"],
+        details=f"doc_id={doc_id} score={res['score']} acc={res['accuracy_score']} comp={res['completeness_score']}",
+    )
+    return {"ok": True, **res}
+
+
+@app.post("/api/documents/{doc_id}/refine")
+async def api_refine_document(
+    doc_id: int,
+    payload: RefineDocumentPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        doc = db.fetchone("SELECT * FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+        if not doc:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+        job = db.fetchone(
+            """
+            SELECT id, source_type, input_preview, transcript_text, mode, model_name, duration_sec, created_at
+            FROM summary_jobs
+            WHERE document_id = ? AND user_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (doc_id, user["id"]),
+        )
+        tpl_row = _load_accessible_template(db, payload.template_id, user["id"]) if payload.template_id else None
+
+    source_text = (payload.source_text or "").strip()
+    if not source_text and job:
+        source_text = (job.get("transcript_text") or "").strip() or (job.get("input_preview") or "").strip()
+
+    try:
+        refined = await refine_document_with_findings(
+            doc_title=doc.get("title") or "เอกสาร",
+            current_html=doc.get("content_html") or "",
+            source_text=source_text,
+            missing_points=payload.missing_points,
+            warnings=payload.warnings,
+            suggestions=payload.suggestions,
+            template_html=(tpl_row.get("content_html") if tpl_row else None),
+            tone=payload.tone or "human_natural",
+            detail_level=payload.detail_level or "deep",
+            model=payload.model,
+        )
+    except Exception as exc:
+        log_system_event(user["id"], "doc.refine.failed", 502, details=f"doc_id={doc_id} err={exc}")
+        raise HTTPException(status_code=502, detail=f"ไม่สามารถปรับปรุงเอกสารได้: {exc}")
+
+    now = now_str()
+    with get_db() as db:
+        db.execute(
+            """
+            UPDATE documents
+            SET content_html = ?, content_text = ?, updated_at = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (refined["content_html"], refined["content_text"], now, doc_id, user["id"]),
+        )
+        max_row = db.fetchone(
+            "SELECT MAX(version_number) AS max_ver FROM document_versions WHERE document_id = ?",
+            (doc_id,),
+        )
+        next_ver = int((max_row or {}).get("max_ver") or 0) + 1
+        db.insert(
+            """
+            INSERT INTO document_versions (document_id, version_number, title, content_html, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (doc_id, next_ver, doc.get("title") or "เอกสาร", refined["content_html"], now),
+        )
+        updated = db.fetchone("SELECT * FROM documents WHERE id = ?", (doc_id,))
+
+    log_system_event(
+        user["id"],
+        "doc.refine",
+        200,
+        ai_latency_ms=refined["ai_latency_ms"],
+        details=f"doc_id={doc_id} ver={next_ver} model={refined['model_used']}",
+    )
+    return {
+        "ok": True,
+        "document": _serialize_doc(updated, source_job=job),
+        "model_used": refined["model_used"],
+        "ai_latency_ms": refined["ai_latency_ms"],
+    }
+
+
+@app.get("/api/documents/{doc_id}/versions")
+def api_list_versions(
+    doc_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        doc = db.fetchone("SELECT id FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+        if not doc:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+        versions = db.fetchall(
+            """
+            SELECT id, document_id, version_number, title, content_html, created_at
+            FROM document_versions
+            WHERE document_id = ?
+            ORDER BY version_number DESC, id DESC
+            """,
+            (doc_id,),
+        )
+    return {"ok": True, "versions": versions}
+
+
+@app.post("/api/documents/{doc_id}/versions/{version_id}/restore")
+def api_restore_version(
+    doc_id: int,
+    version_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    now = now_str()
+    with get_db() as db:
+        doc = db.fetchone("SELECT id FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+        if not doc:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+        ver = db.fetchone(
+            "SELECT * FROM document_versions WHERE id = ? AND document_id = ?",
+            (version_id, doc_id),
+        )
+        if not ver:
+            raise HTTPException(status_code=404, detail="ไม่พบเวอร์ชันที่ต้องการกู้คืน")
+
+        restored_title = ver["title"]
+        restored_html = ver["content_html"]
+        restored_text = html_to_plain_text(restored_html)
+
+        db.execute(
+            """
+            UPDATE documents
+            SET title = ?, content_html = ?, content_text = ?, updated_at = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (restored_title, restored_html, restored_text, now, doc_id, user["id"]),
+        )
+        max_row = db.fetchone(
+            "SELECT MAX(version_number) AS max_ver FROM document_versions WHERE document_id = ?",
+            (doc_id,),
+        )
+        next_ver = int((max_row or {}).get("max_ver") or 0) + 1
+        db.insert(
+            """
+            INSERT INTO document_versions (document_id, version_number, title, content_html, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (doc_id, next_ver, restored_title, restored_html, now),
+        )
+        updated = db.fetchone("SELECT * FROM documents WHERE id = ?", (doc_id,))
+
+    return {"ok": True, "document": _serialize_doc(updated)}
+
+
+# ---------------------------------------------------------------------------
+# Share Endpoints (Private Toggle + Public Read-Only API & A4 HTML Page)
+# ---------------------------------------------------------------------------
+@app.post("/api/documents/{doc_id}/share")
+def api_toggle_share(
+    doc_id: int,
+    payload: SharePayload,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        doc = db.fetchone("SELECT * FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+        if not doc:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+
+        token = doc.get("share_token")
+        if payload.is_shared and not token:
+            token = secrets.token_urlsafe(18)
+
+        expires_at = None
+        if payload.is_shared and payload.expires_days:
+            expires_at = (now_dt() + timedelta(days=payload.expires_days)).strftime("%Y-%m-%d %H:%M:%S")
+
+        db.execute(
+            """
+            UPDATE documents
+            SET is_shared = ?, share_token = ?, share_expires_at = ?, updated_at = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (1 if payload.is_shared else 0, token, expires_at, now_str(), doc_id, user["id"]),
+        )
+        updated = db.fetchone("SELECT * FROM documents WHERE id = ?", (doc_id,))
+
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    host = request.headers.get("host") or request.url.netloc
+    share_url = f"{proto}://{host}/share/{token}" if (payload.is_shared and token) else ""
+
+    return {
+        "ok": True,
+        "is_shared": bool(payload.is_shared),
+        "share_token": token if payload.is_shared else None,
+        "share_url": share_url,
+        "share_expires_at": expires_at,
+        "document": _serialize_doc(updated),
+    }
+
+
+def _get_valid_shared_doc(token: str) -> dict[str, Any]:
+    with get_db() as db:
+        row = db.fetchone(
+            """
+            SELECT d.*, u.display_name AS author_name, u.username AS author_username
+            FROM documents d
+            LEFT JOIN users u ON u.id = d.user_id
+            WHERE d.share_token = ? AND d.is_shared = 1
+            """,
+            (token,),
+        )
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบเอกสารหรือลิงก์แชร์ถูกปิดการใช้งานแล้ว")
+
+    expires_at = row.get("share_expires_at")
+    if expires_at and str(expires_at) < now_str():
+        raise HTTPException(status_code=410, detail="ลิงก์แชร์เอกสารนี้หมดอายุแล้ว")
+    return row
+
+
+@app.get("/api/public/share/{token}")
+def api_public_share(token: str):
+    row = _get_valid_shared_doc(token)
+    doc = _serialize_doc(row)
+    doc["author"] = row.get("author_name") or row.get("author_username") or "Sarup AI"
+    return {"ok": True, "document": doc}
+
+
+@app.get("/share/{token}", response_class=HTMLResponse)
+def page_public_share(token: str):
+    row = _get_valid_shared_doc(token)
+    title = html_lib.escape(row.get("title") or "เอกสารจาก Sarup AI")
+    author = html_lib.escape(row.get("author_name") or row.get("author_username") or "Sarup AI")
+    updated = html_lib.escape(row.get("updated_at") or "")
+    orientation = _normalize_orientation(row.get("page_orientation"))
+    paper_width = "297mm" if orientation == "landscape" else "210mm"
+    paper_min_h = "210mm" if orientation == "landscape" else "297mm"
+    page_css_size = "A4 landscape" if orientation == "landscape" else "A4 portrait"
+    body_html = row.get("content_html") or "<p></p>"
+
+    page = f"""<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{title} — Sarup AI</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet" />
+  <style>
+    :root {{ color-scheme: light; }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 24px 16px 64px;
+      background: #F7F7F8;
+      color: #18181B;
+      font-family: 'Prompt', -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .topbar {{
+      max-width: {paper_width};
+      margin: 0 auto 18px;
+      padding: 12px 18px;
+      background: #FFFFFF;
+      border: 1px solid rgba(0, 0, 0, 0.08);
+      border-radius: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }}
+    .brand {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 15px;
+      color: #18181B;
+      text-decoration: none;
+    }}
+    .meta {{
+      font-size: 13px;
+      color: #6B7280;
+    }}
+    .btn {{
+      font-family: 'Prompt', sans-serif;
+      font-size: 13px;
+      font-weight: 500;
+      border: none;
+      border-radius: 10px;
+      padding: 8px 16px;
+      background: #18181B;
+      color: #fff;
+      cursor: pointer;
+    }}
+    .btn:hover {{ background: #27272A; }}
+    .a4-paper {{
+      width: 100%;
+      max-width: {paper_width};
+      min-height: {paper_min_h};
+      margin: 0 auto;
+      background: #FFFFFF;
+      border: 1px solid rgba(0, 0, 0, 0.08);
+      border-radius: 8px;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
+      padding: 20mm 20mm;
+      line-height: 1.75;
+      font-size: 15px;
+    }}
+    .a4-paper h1 {{ font-size: 24px; margin: 0 0 12px; font-weight: 600; }}
+    .a4-paper h2 {{ font-size: 18px; margin: 22px 0 8px; font-weight: 600; }}
+    .a4-paper h3 {{ font-size: 16px; margin: 16px 0 6px; font-weight: 600; }}
+    .a4-paper p {{ margin: 0 0 12px; }}
+    .a4-paper ul, .a4-paper ol {{ margin: 0 0 14px; padding-left: 24px; }}
+    .a4-paper table {{ width: 100%; border-collapse: collapse; margin: 14px 0; }}
+    .a4-paper th, .a4-paper td {{ border: 1px solid #D4D4D8; padding: 8px 10px; text-align: left; }}
+    .a4-paper th {{ background: #F4F4F5; font-weight: 600; }}
+    .a4-paper hr {{ border: none; border-top: 1px solid #E4E4E7; margin: 18px 0; }}
+    .a4-paper blockquote {{ border-left: 3px solid #18181B; margin: 12px 0; padding: 4px 14px; color: #3F3F46; }}
+    .a4-paper .corp-letterhead {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding-bottom: 10px;
+      margin-bottom: 14px;
+      border-bottom: 2px solid #007A5E;
+    }}
+    .a4-paper .corp-hashtag {{
+      color: #007A5E;
+      font-weight: 700;
+      font-size: 0.92rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      text-align: right;
+    }}
+    .a4-paper .corp-doc-title {{
+      text-align: center;
+      font-weight: 700;
+      font-size: 1.35rem;
+      text-decoration: underline;
+      text-underline-offset: 4px;
+      margin: 6px 0 2px;
+      color: #18181B;
+    }}
+    .a4-paper .corp-doc-dept {{
+      text-align: center;
+      font-weight: 600;
+      font-size: 0.98rem;
+      color: #27272A;
+      margin-bottom: 10px;
+    }}
+    .a4-paper .corp-date {{
+      text-align: right;
+      font-size: 0.92rem;
+      margin: 6px 0 10px;
+      color: #18181B;
+    }}
+    .a4-paper .corp-meta-table {{
+      width: 100%;
+      border-collapse: collapse;
+      margin: 6px 0 12px;
+    }}
+    .a4-paper .corp-meta-table td {{
+      border: none;
+      padding: 2px 6px 2px 0;
+      vertical-align: top;
+    }}
+    .a4-paper .corp-meta-table td:first-child {{
+      width: 92px;
+      font-weight: 600;
+    }}
+    .a4-paper .corp-subject-banner {{
+      background: #D6EEF8;
+      border-top: 1px solid #93C5E2;
+      border-bottom: 1px solid #93C5E2;
+      text-align: center;
+      padding: 7px 14px;
+      margin: 12px 0 16px;
+      color: #111827;
+      font-weight: 600;
+      text-decoration: underline;
+    }}
+    .a4-paper .corp-indent {{
+      text-indent: 2.5em;
+      text-align: justify;
+      line-height: 1.75;
+    }}
+    .a4-paper .corp-table th {{
+      background: #D6EEF8;
+      color: #111827;
+      border: 1px solid #94A3B8;
+    }}
+    .a4-paper .corp-table td {{
+      border: 1px solid #CBD5E1;
+    }}
+    .a4-paper .corp-cat-blue td {{ background: #E8F4FA; }}
+    .a4-paper .corp-cat-peach td {{ background: #FDEEE4; }}
+    .a4-paper .corp-cat-green td {{ background: #E6F5EC; }}
+    .a4-paper .corp-sign-block {{
+      margin-top: 28px;
+      margin-left: auto;
+      width: 260px;
+      text-align: center;
+      line-height: 1.7;
+      page-break-inside: avoid;
+    }}
+    .a4-paper .corp-sign-dual {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+      margin-top: 28px;
+      text-align: center;
+      page-break-inside: avoid;
+    }}
+    @media (max-width: 640px) {{
+      .a4-paper {{ padding: 24px 18px; min-height: auto; }}
+    }}
+    @media print {{
+      @page {{ size: {page_css_size}; margin: 14mm; }}
+      body {{ background: #fff; padding: 0; }}
+      .topbar {{ display: none !important; }}
+      .a4-paper, .a4-paper .corp-subject-banner, .a4-paper .corp-table th, .a4-paper .corp-letterhead,
+      .a4-paper .corp-cat-blue td, .a4-paper .corp-cat-peach td, .a4-paper .corp-cat-green td {{
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }}
+      .a4-paper {{
+        box-shadow: none;
+        border: none;
+        border-radius: 0;
+        padding: 0;
+        max-width: none;
+        min-height: auto;
+      }}
+    }}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">Sarup AI</a>
+    <div class="meta">โดย {author} · อัปเดตล่าสุด {updated} (+07)</div>
+    <button class="btn" onclick="window.print()">พิมพ์ / บันทึก PDF</button>
+  </header>
+  <article class="a4-paper">
+    {body_html}
+  </article>
+</body>
+</html>"""
+    return HTMLResponse(content=page)
+
+
+# ---------------------------------------------------------------------------
+# Export Endpoints (.docx & .md)
+# ---------------------------------------------------------------------------
+@app.get("/api/documents/{doc_id}/export/docx")
+def api_export_docx(
+    doc_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        doc = db.fetchone("SELECT * FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+    if not doc:
+        raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+
+    docx_bytes = html_to_docx_bytes(
+        doc.get("title") or "Sarup Document",
+        doc.get("content_html") or "",
+        page_orientation=doc.get("page_orientation") or "portrait",
+    )
+    filename = _safe_filename(doc.get("title") or "document", "docx")
+    log_system_event(user["id"], "doc.export.docx", 200, details=f"doc_id={doc_id}")
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": _content_disposition(filename)},
+    )
+
+
+@app.get("/api/documents/{doc_id}/export/md")
+def api_export_md(
+    doc_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        doc = db.fetchone("SELECT * FROM documents WHERE id = ? AND user_id = ?", (doc_id, user["id"]))
+    if not doc:
+        raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
+
+    md_text = html_to_markdown(doc.get("content_html") or "")
+    filename = _safe_filename(doc.get("title") or "document", "md")
+    log_system_event(user["id"], "doc.export.md", 200, details=f"doc_id={doc_id}")
+    return Response(
+        content=md_text.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": _content_disposition(filename)},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Templates Endpoints (List, Create, Upload Reference File, Delete)
+# ---------------------------------------------------------------------------
+@app.get("/api/templates")
+def api_list_templates(user: dict[str, Any] = Depends(get_current_user)):
+    with get_db() as db:
+        rows = db.fetchall(
+            """
+            SELECT id, name, category, description, content_html, is_global, created_by, created_at
+            FROM templates
+            WHERE is_global = 1 OR created_by = ?
+            ORDER BY is_global DESC, id ASC
+            """,
+            (user["id"],),
+        )
+
+    def _template_sort_key(r: dict[str, Any]) -> tuple[int, int, int]:
+        name = str(r.get("name") or "")
+        if name.startswith("บันทึกข้อความองค์กร (Poonphol Group"):
+            rank = 0
+        elif name.startswith("รายงานสรุปการประชุมและผลการดำเนินงาน (Poonphol Group"):
+            rank = 1
+        elif bool(r.get("is_global", 0)):
+            rank = 2
+        else:
+            rank = 3
+        return (rank, 0 if bool(r.get("is_global", 0)) else 1, int(r.get("id") or 0))
+
+    rows.sort(key=_template_sort_key)
+    for idx, r in enumerate(rows):
+        r["is_global"] = bool(r.get("is_global", 0))
+        r["is_primary"] = (idx == 0 and str(r.get("name") or "").startswith("บันทึกข้อความองค์กร (Poonphol Group"))
+    return {"ok": True, "templates": rows, "date_th": now_thai_date_str()}
+
+
+@app.post("/api/templates")
+def api_create_template(
+    payload: TemplateCreatePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    is_global = 1 if (payload.is_global and user.get("role") == "admin") else 0
+    now = now_str()
+    with get_db() as db:
+        tid = db.insert(
+            """
+            INSERT INTO templates (name, category, description, content_html, is_global, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.name.strip(),
+                payload.category.strip() or "General",
+                payload.description.strip(),
+                payload.content_html,
+                is_global,
+                user["id"],
+                now,
+            ),
+        )
+        tpl = db.fetchone("SELECT * FROM templates WHERE id = ?", (tid,))
+    tpl["is_global"] = bool(tpl.get("is_global", 0))
+    return {"ok": True, "template": tpl}
+
+
+@app.post("/api/templates/from-file")
+async def api_create_template_from_file(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "read"):
+        raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์เอกสารตัวอย่าง (.docx, .pdf, .txt, .md)")
+
+    filename = getattr(upload, "filename", "") or "template.docx"
+    data = await upload.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="ไฟล์เอกสารว่างเปล่า")
+
+    try:
+        content_html = extract_template_html_from_upload(filename, data)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"ไม่สามารถแปลงไฟล์เป็นเทมเพลตได้: {exc}")
+
+    name = str(form.get("name") or "").strip() or Path(filename).stem
+    category = str(form.get("category") or "Custom").strip() or "Custom"
+    description = str(form.get("description") or "").strip() or f"สร้างจากไฟล์ตัวอย่าง {filename}"
+    raw_global = str(form.get("is_global") or "false").strip().lower()
+    is_global = 1 if (raw_global in ("1", "true", "yes", "on") and user.get("role") == "admin") else 0
+    now = now_str()
+
+    with get_db() as db:
+        tid = db.insert(
+            """
+            INSERT INTO templates (name, category, description, content_html, is_global, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (name[:255], category[:64], description[:1000], content_html, is_global, user["id"], now),
+        )
+        tpl = db.fetchone("SELECT * FROM templates WHERE id = ?", (tid,))
+
+    tpl["is_global"] = bool(tpl.get("is_global", 0))
+    log_system_event(user["id"], "template.from_file", 200, details=f"tpl_id={tid} file={filename}")
+    return {"ok": True, "template": tpl}
+
+
+@app.delete("/api/templates/{template_id}")
+def api_delete_template(
+    template_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        tpl = db.fetchone("SELECT * FROM templates WHERE id = ?", (template_id,))
+        if not tpl:
+            raise HTTPException(status_code=404, detail="ไม่พบเทมเพลต")
+        if user.get("role") != "admin" and tpl.get("created_by") != user["id"]:
+            raise HTTPException(status_code=403, detail="คุณไม่มีสิทธิ์ลบเทมเพลตนี้")
+        db.execute("DELETE FROM templates WHERE id = ?", (template_id,))
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Admin Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/admin/overview")
+def api_admin_overview(_admin: dict[str, Any] = Depends(require_admin)):
+    with get_db() as db:
+        total_users = (db.fetchone("SELECT COUNT(*) AS c FROM users") or {}).get("c", 0)
+        total_docs = (db.fetchone("SELECT COUNT(*) AS c FROM documents") or {}).get("c", 0)
+        shared_docs = (db.fetchone("SELECT COUNT(*) AS c FROM documents WHERE is_shared = 1") or {}).get("c", 0)
+        total_jobs = (db.fetchone("SELECT COUNT(*) AS c FROM summary_jobs") or {}).get("c", 0)
+        total_templates = (db.fetchone("SELECT COUNT(*) AS c FROM templates") or {}).get("c", 0)
+        avg_lat_row = db.fetchone("SELECT AVG(ai_latency_ms) AS avg_ms FROM system_logs WHERE ai_latency_ms IS NOT NULL")
+        avg_latency = (
+            round(float(avg_lat_row["avg_ms"]), 1)
+            if (avg_lat_row and avg_lat_row.get("avg_ms") is not None)
+            else 0.0
+        )
+
+        recent_jobs = db.fetchall(
+            """
+            SELECT j.id, j.user_id, u.username, j.document_id, j.source_type, j.mode,
+                   j.model_name, j.status, j.duration_sec, j.error_msg, j.created_at
+            FROM summary_jobs j
+            LEFT JOIN users u ON u.id = j.user_id
+            ORDER BY j.id DESC
+            LIMIT 30
+            """
+        )
+        recent_logs = db.fetchall(
+            """
+            SELECT l.id, l.user_id, u.username, l.action, l.ai_latency_ms, l.status_code, l.details, l.created_at
+            FROM system_logs l
+            LEFT JOIN users u ON u.id = l.user_id
+            ORDER BY l.id DESC
+            LIMIT 50
+            """
+        )
+
+    return {
+        "ok": True,
+        "stats": {
+            "total_users": int(total_users or 0),
+            "total_documents": int(total_docs or 0),
+            "shared_documents": int(shared_docs or 0),
+            "total_summary_jobs": int(total_jobs or 0),
+            "total_templates": int(total_templates or 0),
+            "avg_ai_latency_ms": avg_latency,
+        },
+        "recent_jobs": recent_jobs,
+        "recent_logs": recent_logs,
+    }
+
+
+@app.get("/api/admin/users")
+def api_admin_users(_admin: dict[str, Any] = Depends(require_admin)):
+    with get_db() as db:
+        rows = db.fetchall(
+            """
+            SELECT u.id, u.username, u.email, u.display_name, u.role, u.is_active, u.created_at, u.updated_at,
+                   (SELECT COUNT(*) FROM documents d WHERE d.user_id = u.id) AS doc_count,
+                   (SELECT COUNT(*) FROM summary_jobs j WHERE j.user_id = u.id) AS job_count
+            FROM users u
+            ORDER BY u.id ASC
+            """
+        )
+    for r in rows:
+        r["is_active"] = bool(r.get("is_active", 1))
+    return {"ok": True, "users": rows}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def api_admin_patch_user(
+    user_id: int,
+    payload: AdminUserPatchPayload,
+    admin: dict[str, Any] = Depends(require_admin),
+):
+    with get_db() as db:
+        target = db.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
+        if not target:
+            raise HTTPException(status_code=404, detail="ไม่พบผู้ใช้งาน")
+
+        role = payload.role.strip().lower() if payload.role else target["role"]
+        if role not in ("user", "admin"):
+            raise HTTPException(status_code=400, detail="role ต้องเป็น user หรือ admin")
+        is_active = (1 if payload.is_active else 0) if payload.is_active is not None else target["is_active"]
+        display_name = payload.display_name.strip() if payload.display_name is not None else target["display_name"]
+        pw_hash = hash_password(payload.new_password) if payload.new_password else target["password_hash"]
+
+        if user_id == admin["id"] and (not is_active or role != "admin"):
+            raise HTTPException(status_code=400, detail="ไม่สามารถระงับหรือลดสิทธิ์บัญชีผู้ดูแลของตนเองได้")
+
+        db.execute(
+            """
+            UPDATE users
+            SET role = ?, is_active = ?, display_name = ?, password_hash = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (role, is_active, display_name, pw_hash, now_str(), user_id),
+        )
+        updated = db.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
+
+    log_system_event(
+        admin["id"],
+        "admin.user.update",
+        200,
+        details=f"target_user_id={user_id} role={role} active={is_active}",
+    )
+    return {"ok": True, "user": _serialize_user(updated)}
+
+
+def _mask_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 10:
+        return "***"
+    return f"{key[:6]}...{key[-4:]}"
+
+
+@app.get("/api/admin/settings")
+def api_admin_get_settings(_admin: dict[str, Any] = Depends(require_admin)):
+    cfg = get_effective_ai_config()
+    raw_settings = get_all_settings()
+    return {
+        "ok": True,
+        "settings": {
+            "ai_base_url": cfg["base_url"],
+            "ai_api_key_masked": _mask_key(cfg["api_key"]),
+            "has_ai_api_key": bool(cfg["api_key"]),
+            "ai_model": cfg["model"],
+            "prompt_executive": cfg["prompt_executive"],
+            "prompt_bullets": cfg["prompt_bullets"],
+            "prompt_meeting": cfg["prompt_meeting"],
+            "prompt_custom": cfg["prompt_custom"],
+            "raw_keys": list(raw_settings.keys()),
+        },
+    }
+
+
+@app.patch("/api/admin/settings")
+def api_admin_patch_settings(
+    payload: AdminSettingsPatchPayload,
+    admin: dict[str, Any] = Depends(require_admin),
+):
+    updates = {
+        "ai_base_url": payload.ai_base_url,
+        "ai_api_key": payload.ai_api_key,
+        "ai_model": payload.ai_model,
+        "prompt_executive": payload.prompt_executive,
+        "prompt_bullets": payload.prompt_bullets,
+        "prompt_meeting": payload.prompt_meeting,
+        "prompt_custom": payload.prompt_custom,
+    }
+    changed: list[str] = []
+    for k, v in updates.items():
+        if v is not None:
+            val = v.strip()
+            if k == "ai_base_url":
+                val = val.rstrip("/")
+            if k == "ai_api_key" and val == "":
+                continue
+            set_setting(k, val)
+            changed.append(k)
+
+    log_system_event(admin["id"], "admin.settings.update", 200, details=f"updated={','.join(changed)}")
+    cfg = get_effective_ai_config()
+    return {
+        "ok": True,
+        "updated": changed,
+        "settings": {
+            "ai_base_url": cfg["base_url"],
+            "ai_api_key_masked": _mask_key(cfg["api_key"]),
+            "has_ai_api_key": bool(cfg["api_key"]),
+            "ai_model": cfg["model"],
+            "prompt_executive": cfg["prompt_executive"],
+            "prompt_bullets": cfg["prompt_bullets"],
+            "prompt_meeting": cfg["prompt_meeting"],
+            "prompt_custom": cfg["prompt_custom"],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Static Frontend Serving (SPA + Assets)
+# ---------------------------------------------------------------------------
+@app.get("/static/{file_path:path}")
+def serve_static(file_path: str):
+    if not STATIC_DIR.exists():
+        raise HTTPException(status_code=404, detail="Static directory not found")
+    target = (STATIC_DIR / file_path).resolve()
+    try:
+        target.relative_to(STATIC_DIR.resolve())
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(str(target), headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/")
+def serve_index():
+    index_file = STATIC_DIR / "index.html"
+    if not index_file.is_file():
+        return JSONResponse(
+            {"ok": True, "service": "Sarup AI Backend", "version": APP_VERSION},
+            status_code=200,
+        )
+    return FileResponse(str(index_file), headers={"Cache-Control": "no-cache"})

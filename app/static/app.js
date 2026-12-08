@@ -1,0 +1,2306 @@
+/* ============================================================
+   Sarup AI v2 — Class-SS Frontend Application Logic
+   All-Format Audio, Deep Human Summary, Template-Guided,
+   Fact Verification & Auto-Refine, Word Online A4 Editor
+   ============================================================ */
+
+(() => {
+  'use strict';
+
+  const MOON_SVG = '<svg class="ico" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+  const SUN_SVG = '<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>';
+
+  const state = {
+    user: null,
+    currentPage: 'summarize',
+    theme: localStorage.getItem('sarup_theme') || 'light',
+    sidebarCollapsed: localStorage.getItem('sarup_sidebar_collapsed') === '1',
+    focusMode: false,
+
+    folders: [],
+    documents: [],
+    templates: [],
+
+    activeFolderId: '',
+    docsSearch: '',
+    activeTemplateCat: '',
+
+    sumSource: 'text',
+    sumMode: 'executive',
+    selectedFile: null,
+    selectedAudioFile: null,
+    audioPreviewUrl: null,
+    recognition: null,
+    isRecording: false,
+
+    currentDoc: {
+      id: null,
+      title: 'เอกสารใหม่',
+      folder_id: null,
+      content_html: '',
+      page_orientation: 'portrait',
+      is_shared: false,
+      share_token: null,
+      source_text: '',
+      transcript_text: '',
+    },
+    lastVerification: null,
+    isDirty: false,
+    isSaving: false,
+    autoSaveTimer: null,
+    savedRange: null,
+    pendingAi: null,
+  };
+
+  const PAGE_META = {
+    summarize: {
+      title: 'สรุปเนื้อหาด้วย AI',
+      subtitle: 'วางข้อความ อัปโหลดไฟล์เอกสาร ลิงก์เว็บ หรือไฟล์เสียงทุกฟอร์แมต',
+    },
+    editor: {
+      title: 'Word Online A4 Editor',
+      subtitle: 'แก้ไขเอกสาร A4 ตรวจสอบความถูกต้องเทียบต้นฉบับ และส่งออก PDF / DOCX',
+    },
+    docs: {
+      title: 'เอกสารและโฟลเดอร์ของฉัน',
+      subtitle: 'ค้นหา จัดหมวดหมู่ และจัดการเอกสารที่สรุปและสร้างไว้ทั้งหมด',
+    },
+    templates: {
+      title: 'คลังเทมเพลตเอกสาร',
+      subtitle: 'อัปโหลดเอกสารตัวอย่างเพื่อให้ AI สรุปตามโครงสร้าง หรือใช้เทมเพลตสำเร็จรูป',
+    },
+    admin: {
+      title: 'สถานะระบบ 3 จุด & ผู้ดูแลระบบ',
+      subtitle: 'Web Backend, ฐานข้อมูล db.nutthawut.dev และ AI Gateway ai.nutthawut.dev',
+    },
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  /* ==================== STATUS PILL TOAST ==================== */
+  let islandTimer = null;
+  function showIsland(text, type = 'info', duration = 3200) {
+    const el = $('dynamic-island');
+    const txt = $('di-text');
+    if (!el || !txt) return;
+    clearTimeout(islandTimer);
+    txt.textContent = text;
+    el.className = `status-pill-toast visible ${type}`;
+    el.setAttribute('aria-hidden', 'false');
+    if (type !== 'loading' && duration > 0) {
+      islandTimer = setTimeout(() => {
+        el.classList.remove('visible');
+        el.setAttribute('aria-hidden', 'true');
+      }, duration);
+    }
+  }
+
+  function hideIsland() {
+    const el = $('dynamic-island');
+    if (!el) return;
+    clearTimeout(islandTimer);
+    el.classList.remove('visible');
+    el.setAttribute('aria-hidden', 'true');
+  }
+
+  /* ==================== UTILITIES ==================== */
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function stripHtml(html) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html || '';
+    return (tmp.textContent || tmp.innerText || '').trim();
+  }
+
+  function countWords(text) {
+    const clean = (text || '').trim();
+    if (!clean) return 0;
+    if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+      try {
+        const seg = new Intl.Segmenter('th', { granularity: 'word' });
+        let count = 0;
+        for (const s of seg.segment(clean)) {
+          if (s.isWordLike) count++;
+        }
+        return count;
+      } catch (_) {
+        // fallback
+      }
+    }
+    return clean.split(/\s+/).filter(Boolean).length;
+  }
+
+  function formatDateTH(isoStr) {
+    if (!isoStr) return '—';
+    try {
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 16);
+      return d.toLocaleString('th-TH', {
+        timeZone: 'Asia/Bangkok',
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch (_) {
+      return String(isoStr);
+    }
+  }
+
+  function formatTodayTH() {
+    return new Date().toLocaleDateString('th-TH', {
+      timeZone: 'Asia/Bangkok',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    });
+  }
+
+  function formatTodayThaiBE() {
+    const months = [
+      'มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน',
+      'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม',
+    ];
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Bangkok',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date());
+    const y = Number(parts.find((p) => p.type === 'year')?.value || new Date().getFullYear());
+    const m = Number(parts.find((p) => p.type === 'month')?.value || 1);
+    const d = Number(parts.find((p) => p.type === 'day')?.value || 1);
+    return `${d} ${months[m - 1] || ''} พ.ศ. ${y + 543}`;
+  }
+
+  function isPoonpholTemplate(tpl) {
+    if (!tpl) return false;
+    return Boolean(tpl.is_primary) || /poonphol|กุ๊ก|พูลผล/i.test(tpl.name || '');
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let i = 0;
+    let val = bytes;
+    while (val >= 1024 && i < units.length - 1) {
+      val /= 1024;
+      i++;
+    }
+    return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  async function api(url, options = {}) {
+    const opts = {
+      credentials: 'same-origin',
+      ...options,
+    };
+    const isFormData = opts.body instanceof FormData;
+    if (!isFormData && opts.body && typeof opts.body === 'object') {
+      opts.headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+      opts.body = JSON.stringify(opts.body);
+    }
+
+    const res = await fetch(url, opts);
+    let data = null;
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = null;
+      }
+    } else {
+      data = await res.text();
+    }
+
+    if (!res.ok) {
+      if (res.status === 401 && !url.includes('/api/auth/') && !url.includes('/api/health')) {
+        showAuthScreen();
+      }
+      const msg =
+        (data && typeof data === 'object' && (data.detail || data.message || data.error)) ||
+        (typeof data === 'string' && data.slice(0, 180)) ||
+        `HTTP ${res.status}`;
+      const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  /* ==================== THEME & SIDEBAR ==================== */
+  function applyTheme(theme) {
+    state.theme = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', state.theme);
+    localStorage.setItem('sarup_theme', state.theme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute('content', state.theme === 'dark' ? '#0E0F12' : '#F7F7F8');
+    document.querySelectorAll('.theme-icon-slot').forEach((el) => {
+      el.innerHTML = state.theme === 'dark' ? SUN_SVG : MOON_SVG;
+    });
+  }
+
+  function toggleTheme() {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  function applySidebarState() {
+    const sb = $('sidebar');
+    if (!sb) return;
+    sb.classList.toggle('collapsed', state.sidebarCollapsed);
+    document.body.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
+    localStorage.setItem('sarup_sidebar_collapsed', state.sidebarCollapsed ? '1' : '0');
+  }
+
+  function setFocusMode(enabled) {
+    state.focusMode = Boolean(enabled);
+    document.body.classList.toggle('focus-mode', state.focusMode);
+    $('focus-exit-bar')?.classList.toggle('hidden', !state.focusMode);
+    if (state.focusMode) {
+      showIsland('เข้าสู่โหมดโฟกัสการเขียน (กด Esc เพื่อออก)', 'info', 2400);
+    }
+  }
+
+  /* ==================== AUTH ==================== */
+  function showAuthScreen() {
+    state.user = null;
+    stopAutoSave();
+    setFocusMode(false);
+    $('app-shell').classList.add('hidden');
+    $('auth-screen').classList.remove('hidden');
+  }
+
+  function showAppShell(user) {
+    state.user = user;
+    $('auth-screen').classList.add('hidden');
+    $('app-shell').classList.remove('hidden');
+
+    const name = user.display_name || user.username || 'ผู้ใช้';
+    $('user-display-name').textContent = name;
+    $('user-role-badge').textContent = user.role || 'user';
+    $('user-avatar').textContent = name.charAt(0).toUpperCase();
+
+    const isAdmin = user.role === 'admin';
+    $('admin-only-panel').classList.toggle('hidden', !isAdmin);
+    $('non-admin-notice').classList.toggle('hidden', isAdmin);
+
+    startAutoSave();
+    bootstrapWorkspace();
+  }
+
+  async function checkAuth() {
+    try {
+      const res = await api('/api/auth/me');
+      const user = res?.user || res;
+      if (user && user.username) {
+        showAppShell(user);
+      } else {
+        showAuthScreen();
+      }
+    } catch (_) {
+      showAuthScreen();
+    }
+  }
+
+  async function bootstrapWorkspace() {
+    await Promise.allSettled([
+      loadFolders(),
+      loadDocuments(),
+      loadTemplates(),
+      loadHealth(),
+    ]);
+  }
+
+  /* ==================== NAVIGATION ==================== */
+  function navigateTo(page) {
+    if (!PAGE_META[page]) page = 'summarize';
+    state.currentPage = page;
+
+    document.querySelectorAll('.page-section').forEach((sec) => {
+      const match = sec.id === `page-${page}`;
+      sec.classList.toggle('hidden', !match);
+      sec.classList.toggle('active', match);
+    });
+
+    document.querySelectorAll('.nav-item, .m-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.page === page);
+    });
+
+    $('topbar-title').textContent = PAGE_META[page].title;
+    $('topbar-subtitle').textContent = PAGE_META[page].subtitle;
+
+    if (page !== 'editor' && state.focusMode) {
+      setFocusMode(false);
+    }
+    if (page === 'docs') loadDocuments();
+    if (page === 'templates') loadTemplates();
+    if (page === 'admin') {
+      loadHealth();
+      if (state.user?.role === 'admin') {
+        loadAdminOverview();
+        loadAdminUsers();
+        loadAdminSettings();
+      }
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  /* ==================== MODALS & DRAWERS ==================== */
+  function openModal(id) {
+    $(id)?.classList.remove('hidden');
+  }
+
+  function closeModal(id) {
+    $(id)?.classList.add('hidden');
+  }
+
+  function openVersionsDrawer() {
+    closeVerifyDrawer();
+    $('versions-drawer-backdrop').classList.remove('hidden');
+    $('versions-drawer').classList.remove('hidden');
+  }
+
+  function closeVersionsDrawer() {
+    $('versions-drawer-backdrop').classList.add('hidden');
+    $('versions-drawer').classList.add('hidden');
+  }
+
+  function openVerifyDrawer(tab = 'verify') {
+    closeVersionsDrawer();
+    $('verify-drawer-backdrop').classList.remove('hidden');
+    $('verify-drawer').classList.remove('hidden');
+    switchVerifyDrawerTab(tab);
+    renderSourceDrawer();
+  }
+
+  function closeVerifyDrawer() {
+    $('verify-drawer-backdrop').classList.add('hidden');
+    $('verify-drawer').classList.add('hidden');
+  }
+
+  function switchVerifyDrawerTab(tab) {
+    document.querySelectorAll('[data-vdrawer-tab]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.vdrawerTab === tab);
+    });
+    $('vdrawer-pane-verify').classList.toggle('hidden', tab !== 'verify');
+    $('vdrawer-pane-source').classList.toggle('hidden', tab !== 'source');
+  }
+
+  /* ==================== PAGE 1: AI SUMMARIZER HUB ==================== */
+  function setSumSource(source) {
+    state.sumSource = source;
+    document.querySelectorAll('.source-switcher .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.source === source);
+    });
+    ['text', 'file', 'url', 'audio'].forEach((s) => {
+      const panel = $(`source-panel-${s}`);
+      if (panel) {
+        panel.classList.toggle('hidden', s !== source);
+        panel.classList.toggle('active', s === source);
+      }
+    });
+  }
+
+  function setSumMode(mode) {
+    state.sumMode = mode;
+    document.querySelectorAll('#mode-cards-grid .mode-card').forEach((c) => {
+      c.classList.toggle('active', c.dataset.mode === mode);
+    });
+    $('custom-prompt-wrap').classList.toggle('hidden', mode !== 'custom');
+  }
+
+  function updateSumTextStats() {
+    const text = $('sum-text-input').value || '';
+    const words = countWords(text);
+    $('sum-text-stats').textContent = `${words.toLocaleString()} คำ · ${text.length.toLocaleString()} ตัวอักษร`;
+  }
+
+  function handleSelectedFile(file) {
+    if (!file) return;
+    state.selectedFile = file;
+    const ext = (file.name.split('.').pop() || 'FILE').toUpperCase();
+    $('selected-file-ext').textContent = ext;
+    $('selected-file-name').textContent = file.name;
+    $('selected-file-size').textContent = formatBytes(file.size);
+    $('selected-file-card').classList.remove('hidden');
+  }
+
+  function clearSelectedFile() {
+    state.selectedFile = null;
+    $('sum-file-input').value = '';
+    $('selected-file-card').classList.add('hidden');
+  }
+
+  /* All-Format Audio Upload & Transcribe First (v2) */
+  function handleSelectedAudioFile(file) {
+    if (!file) return;
+    if (file.size > 52 * 1024 * 1024) {
+      showIsland('ไฟล์เสียงมีขนาดใหญ่เกิน 50MB', 'error', 4000);
+      return;
+    }
+    if (state.audioPreviewUrl) {
+      URL.revokeObjectURL(state.audioPreviewUrl);
+    }
+    state.selectedAudioFile = file;
+    state.audioPreviewUrl = URL.createObjectURL(file);
+
+    const ext = (file.name.split('.').pop() || 'AUDIO').toUpperCase();
+    $('selected-audio-ext').textContent = ext;
+    $('selected-audio-name').textContent = file.name;
+    $('selected-audio-size').textContent = formatBytes(file.size);
+    $('audio-preview-player').src = state.audioPreviewUrl;
+    $('selected-audio-card').classList.remove('hidden');
+    $('audio-status-line').textContent = `เลือกไฟล์ "${file.name}" แล้ว — กด "ถอดเสียงก่อนสรุป" เพื่อตรวจข้อความ หรือกดปุ่มสรุปด้านขวาได้ทันที`;
+  }
+
+  function clearSelectedAudioFile() {
+    if (state.audioPreviewUrl) {
+      URL.revokeObjectURL(state.audioPreviewUrl);
+      state.audioPreviewUrl = null;
+    }
+    state.selectedAudioFile = null;
+    $('sum-audio-file-input').value = '';
+    $('audio-preview-player').removeAttribute('src');
+    $('selected-audio-card').classList.add('hidden');
+  }
+
+  async function transcribeAudioFirst() {
+    if (!state.selectedAudioFile) {
+      showIsland('กรุณาเลือกไฟล์เสียงก่อนถอดเสียง', 'error');
+      return;
+    }
+    const btn = $('btn-transcribe-first');
+    btn.disabled = true;
+    showIsland('กำลังแปลงและถอดเสียงด้วย Whisper...', 'loading');
+    $('audio-status-line').textContent = 'กำลังถอดเสียงไฟล์ที่อัปโหลด กรุณารอสักครู่...';
+
+    try {
+      const fd = new FormData();
+      fd.append('file', state.selectedAudioFile);
+      const lang = $('audio-transcribe-lang').value || 'auto';
+      if (lang) fd.append('language', lang);
+
+      const res = await api('/api/audio/transcribe', { method: 'POST', body: fd });
+      const transcript = res?.transcript || '';
+      $('sum-audio-transcript').value = transcript;
+      const dur = res?.duration_sec ? `${Math.round(res.duration_sec)} วินาที` : '';
+      const detected = res?.language ? `ภาษา: ${res.language}` : '';
+      $('audio-status-line').textContent = `ถอดเสียงสำเร็จ ${[detected, dur].filter(Boolean).join(' · ')} — ตรวจสอบ/แก้ไขข้อความด้านล่างแล้วกดสรุปได้เลย`;
+      showIsland('ถอดเสียงเรียบร้อยแล้ว', 'success', 3000);
+    } catch (err) {
+      $('audio-status-line').textContent = `ถอดเสียงไม่สำเร็จ: ${err.message}`;
+      showIsland(`ถอดเสียงไม่สำเร็จ: ${err.message}`, 'error', 4500);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function toggleVoiceRecording() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      showIsland('เบราว์เซอร์นี้ไม่รองรับ Web Speech API (แนะนำ Chrome / Edge)', 'error', 4000);
+      return;
+    }
+
+    if (state.isRecording && state.recognition) {
+      state.recognition.stop();
+      return;
+    }
+
+    const rec = new SpeechRec();
+    rec.lang = $('audio-lang-select').value || 'th-TH';
+    rec.continuous = true;
+    rec.interimResults = true;
+
+    let baseText = $('sum-audio-transcript').value.trim();
+    if (baseText) baseText += ' ';
+
+    rec.onstart = () => {
+      state.isRecording = true;
+      $('btn-toggle-mic').classList.add('recording');
+      $('mic-btn-label').textContent = 'หยุดอัดเสียง';
+      $('audio-status-line').textContent = `กำลังรับเสียงพูด (${rec.lang})...`;
+      showIsland('กำลังบันทึกเสียงพูดแบบเรียลไทม์...', 'info', 2400);
+    };
+
+    rec.onresult = (event) => {
+      let finalChunk = '';
+      let interimChunk = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = event.results[i][0].transcript;
+        if (event.results[i].isFinal) {
+          finalChunk += transcript + ' ';
+        } else {
+          interimChunk += transcript;
+        }
+      }
+      if (finalChunk) baseText += finalChunk;
+      $('sum-audio-transcript').value = (baseText + interimChunk).trim();
+    };
+
+    rec.onerror = (ev) => {
+      $('audio-status-line').textContent = `ไมโครโฟนขัดข้อง: ${ev.error}`;
+      showIsland(`ไมโครโฟนขัดข้อง: ${ev.error}`, 'error', 3500);
+    };
+
+    rec.onend = () => {
+      state.isRecording = false;
+      $('btn-toggle-mic').classList.remove('recording');
+      $('mic-btn-label').textContent = 'เริ่มอัดเสียงสด';
+      $('audio-status-line').textContent = 'หยุดอัดเสียงแล้ว — ตรวจสอบข้อความด้านล่างแล้วกดสรุปได้เลย';
+    };
+
+    state.recognition = rec;
+    try {
+      rec.start();
+    } catch (_) {
+      showIsland('ไม่สามารถเปิดไมโครโฟนได้', 'error', 3000);
+    }
+  }
+
+  async function runSummarize() {
+    const btn = $('btn-run-summarize');
+    const source = state.sumSource;
+    const mode = state.sumMode;
+    const title = ($('sum-doc-title').value || '').trim();
+    const folderId = $('sum-folder-select').value || '';
+    const customPrompt = ($('sum-custom-prompt').value || '').trim();
+    const detailLevel = $('sum-detail-level').value || 'deep';
+    const tone = $('sum-tone').value || 'human_natural';
+    const templateId = $('sum-template-select').value || '';
+
+    if (mode === 'custom' && !customPrompt) {
+      showIsland('กรุณากรอกคำสั่งกำหนดเอง (Custom Prompt)', 'error');
+      $('sum-custom-prompt').focus();
+      return;
+    }
+
+    const requestOpts = { method: 'POST' };
+    let loadingLabel = 'กำลังสรุปเนื้อหาด้วย AI...';
+
+    if (source === 'file') {
+      if (!state.selectedFile) {
+        showIsland('กรุณาเลือกไฟล์ PDF, DOCX, TXT หรือ MD ก่อน', 'error');
+        return;
+      }
+      const fd = new FormData();
+      fd.append('source_type', 'file');
+      fd.append('mode', mode);
+      fd.append('detail_level', detailLevel);
+      fd.append('tone', tone);
+      fd.append('file', state.selectedFile);
+      if (templateId) fd.append('template_id', templateId);
+      if (title) fd.append('title', title);
+      if (folderId) fd.append('folder_id', folderId);
+      if (customPrompt) fd.append('custom_prompt', customPrompt);
+      requestOpts.body = fd;
+    } else if (source === 'text') {
+      const text = ($('sum-text-input').value || '').trim();
+      if (!text) {
+        showIsland('กรุณาวางข้อความที่ต้องการสรุป', 'error');
+        $('sum-text-input').focus();
+        return;
+      }
+      requestOpts.body = {
+        source_type: 'text',
+        mode,
+        detail_level: detailLevel,
+        tone,
+        template_id: templateId ? Number(templateId) : undefined,
+        text,
+        title: title || undefined,
+        folder_id: folderId ? Number(folderId) : undefined,
+        custom_prompt: customPrompt || undefined,
+      };
+    } else if (source === 'url') {
+      const urlVal = ($('sum-url-input').value || '').trim();
+      if (!urlVal || !/^https?:\/\//i.test(urlVal)) {
+        showIsland('กรุณากรอกลิงก์ URL ที่ขึ้นต้นด้วย http:// หรือ https://', 'error');
+        $('sum-url-input').focus();
+        return;
+      }
+      requestOpts.body = {
+        source_type: 'url',
+        mode,
+        detail_level: detailLevel,
+        tone,
+        template_id: templateId ? Number(templateId) : undefined,
+        url: urlVal,
+        title: title || undefined,
+        folder_id: folderId ? Number(folderId) : undefined,
+        custom_prompt: customPrompt || undefined,
+      };
+    } else if (source === 'audio') {
+      if (state.isRecording && state.recognition) {
+        state.recognition.stop();
+      }
+      const transcript = ($('sum-audio-transcript').value || '').trim();
+      if (state.selectedAudioFile && !transcript) {
+        loadingLabel = 'กำลังถอดเสียงไฟล์และสรุปด้วย AI...';
+        const fd = new FormData();
+        fd.append('source_type', 'audio');
+        fd.append('mode', mode);
+        fd.append('detail_level', detailLevel);
+        fd.append('tone', tone);
+        fd.append('file', state.selectedAudioFile);
+        const lang = $('audio-transcribe-lang').value || 'auto';
+        if (lang) fd.append('language', lang);
+        if (templateId) fd.append('template_id', templateId);
+        if (title) fd.append('title', title);
+        if (folderId) fd.append('folder_id', folderId);
+        if (customPrompt) fd.append('custom_prompt', customPrompt);
+        requestOpts.body = fd;
+      } else if (transcript) {
+        requestOpts.body = {
+          source_type: 'audio',
+          mode,
+          detail_level: detailLevel,
+          tone,
+          template_id: templateId ? Number(templateId) : undefined,
+          text: transcript,
+          transcript,
+          title: title || undefined,
+          folder_id: folderId ? Number(folderId) : undefined,
+          custom_prompt: customPrompt || undefined,
+        };
+      } else {
+        showIsland('กรุณาอัปโหลดไฟล์เสียงหรืออัดเสียงพูดก่อนสรุป', 'error');
+        return;
+      }
+    }
+
+    btn.disabled = true;
+    showIsland(loadingLabel, 'loading');
+
+    try {
+      const res = await api('/api/summarize', requestOpts);
+      const doc = res?.document || res;
+      if (doc && res?.job?.transcript_text && !doc.transcript_text) {
+        doc.transcript_text = res.job.transcript_text;
+      }
+      const ms = res?.ai_latency_ms ? ` (${Math.round(res.ai_latency_ms)} ms)` : '';
+      showIsland(`สรุปเนื้อหาสำเร็จ${ms}`, 'success', 3200);
+      loadDocuments();
+      if (doc && doc.id) {
+        loadDocIntoEditor(doc);
+        navigateTo('editor');
+      }
+    } catch (err) {
+      showIsland(`สรุปไม่สำเร็จ: ${err.message}`, 'error', 4800);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* ==================== PAGE 2: WORD ONLINE A4 EDITOR ==================== */
+  function updateEditorStats() {
+    const editor = $('a4-editor');
+    const text = (editor.innerText || editor.textContent || '').trim();
+    const words = countWords(text);
+    const chars = text.length;
+    const mins = Math.max(1, Math.ceil(words / 220));
+
+    $('editor-word-count').textContent = `${words.toLocaleString()} คำ`;
+    $('editor-char-count').textContent = `${chars.toLocaleString()} ตัวอักษร`;
+    $('editor-read-time').textContent = `อ่าน ~${mins} นาที`;
+  }
+
+  function setAutoSaveBadge(status, text) {
+    const badge = $('autosave-badge');
+    const label = $('autosave-text');
+    const focusLabel = $('focus-autosave-text');
+    if (badge) badge.className = `autosave-badge ${status}`;
+    if (label) label.textContent = text;
+    if (focusLabel) focusLabel.textContent = text;
+  }
+
+  function markDocDirty() {
+    state.isDirty = true;
+    setAutoSaveBadge('dirty', 'ยังไม่บันทึก');
+    updateEditorStats();
+  }
+
+  function applyOrientation(orientation) {
+    const orient = orientation === 'landscape' ? 'landscape' : 'portrait';
+    state.currentDoc.page_orientation = orient;
+    const paper = $('a4-paper');
+    paper.classList.toggle('landscape', orient === 'landscape');
+    paper.classList.toggle('portrait', orient === 'portrait');
+
+    const btn = $('btn-toggle-orientation');
+    if (btn) btn.textContent = orient === 'landscape' ? 'แนวนอน A4' : 'แนวตั้ง A4';
+    const badge = $('editor-orientation-badge');
+    if (badge) {
+      badge.textContent = orient === 'landscape' ? 'A4 แนวนอน (297×210 mm)' : 'A4 แนวตั้ง (210×297 mm)';
+    }
+
+    let styleEl = $('dynamic-print-page-style');
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'dynamic-print-page-style';
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent = `@page { size: A4 ${orient}; margin: 15mm; }`;
+  }
+
+  function loadDocIntoEditor(doc) {
+    state.currentDoc = {
+      id: doc.id ?? null,
+      title: doc.title || 'เอกสารไม่มีชื่อ',
+      folder_id: doc.folder_id ?? null,
+      content_html: doc.content_html || '',
+      page_orientation: doc.page_orientation || 'portrait',
+      is_shared: Boolean(doc.is_shared),
+      share_token: doc.share_token || null,
+      source_text: doc.source_text || doc.transcript_text || '',
+      transcript_text: doc.transcript_text || doc.source_text || '',
+    };
+    state.lastVerification = null;
+    $('verify-results-wrap').classList.add('hidden');
+    $('verify-empty-state').classList.remove('hidden');
+
+    $('editor-doc-title').value = state.currentDoc.title;
+    $('editor-folder-select').value = state.currentDoc.folder_id ? String(state.currentDoc.folder_id) : '';
+    $('a4-editor').innerHTML = state.currentDoc.content_html || '<p><br></p>';
+    $('editor-doc-id-badge').textContent = state.currentDoc.id ? `DOC #${state.currentDoc.id}` : 'ร่างใหม่';
+    applyOrientation(state.currentDoc.page_orientation);
+    state.isDirty = false;
+    setAutoSaveBadge('saved', 'บันทึกแล้ว');
+    updateEditorStats();
+    hideAiPreview();
+    renderSourceDrawer();
+  }
+
+  function createBlankEditorDoc() {
+    loadDocIntoEditor({
+      id: null,
+      title: 'เอกสารใหม่',
+      folder_id: state.activeFolderId ? Number(state.activeFolderId) : null,
+      content_html: '<h1>เอกสารใหม่</h1><p>เริ่มพิมพ์เนื้อหาของคุณที่นี่...</p>',
+      page_orientation: 'portrait',
+      is_shared: false,
+      share_token: null,
+      source_text: '',
+    });
+    state.isDirty = true;
+    setAutoSaveBadge('dirty', 'ร่างใหม่');
+    navigateTo('editor');
+    $('a4-editor').focus();
+  }
+
+  async function openDocumentById(docId) {
+    showIsland('กำลังเปิดเอกสาร...', 'loading');
+    try {
+      const res = await api(`/api/documents/${docId}`);
+      const doc = res?.document || res;
+      if (doc && res?.source_text && !doc.source_text) doc.source_text = res.source_text;
+      if (doc && res?.transcript_text && !doc.transcript_text) doc.transcript_text = res.transcript_text;
+      loadDocIntoEditor(doc);
+      navigateTo('editor');
+      hideIsland();
+    } catch (err) {
+      showIsland(`เปิดเอกสารไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  async function saveCurrentDocument(createVersion = false, silent = false) {
+    if (state.isSaving || !state.user) return null;
+    const title = ($('editor-doc-title').value || '').trim() || 'เอกสารไม่มีชื่อ';
+    const contentHtml = $('a4-editor').innerHTML;
+    const contentText = stripHtml(contentHtml);
+    const folderVal = $('editor-folder-select').value;
+    const folderId = folderVal ? Number(folderVal) : null;
+
+    state.isSaving = true;
+    setAutoSaveBadge('saving', 'กำลังบันทึก...');
+
+    try {
+      let res;
+      if (state.currentDoc.id) {
+        res = await api(`/api/documents/${state.currentDoc.id}`, {
+          method: 'PUT',
+          body: {
+            title,
+            folder_id: folderId,
+            clear_folder: folderId === null,
+            content_html: contentHtml,
+            page_orientation: state.currentDoc.page_orientation,
+            create_version: Boolean(createVersion),
+          },
+        });
+      } else {
+        res = await api('/api/documents', {
+          method: 'POST',
+          body: {
+            title,
+            folder_id: folderId,
+            content_html: contentHtml,
+            content_text: contentText,
+            source_type: 'manual',
+            page_orientation: state.currentDoc.page_orientation,
+          },
+        });
+      }
+
+      const saved = res?.document || res;
+      if (saved && saved.id) {
+        state.currentDoc.id = saved.id;
+        state.currentDoc.title = saved.title || title;
+        state.currentDoc.folder_id = saved.folder_id ?? folderId;
+        state.currentDoc.is_shared = Boolean(saved.is_shared);
+        state.currentDoc.share_token = saved.share_token || state.currentDoc.share_token;
+        $('editor-doc-id-badge').textContent = `DOC #${saved.id}`;
+      }
+      state.isDirty = false;
+      setAutoSaveBadge('saved', 'บันทึกแล้ว');
+      if (!silent) {
+        showIsland(createVersion ? 'บันทึกเอกสารและสร้างเวอร์ชันแล้ว' : 'บันทึกอัตโนมัติแล้ว', 'success', 2200);
+      } else {
+        showIsland('บันทึกอัตโนมัติแล้ว', 'success', 1600);
+      }
+      loadDocuments(true);
+      return state.currentDoc;
+    } catch (err) {
+      setAutoSaveBadge('dirty', 'บันทึกไม่สำเร็จ');
+      if (!silent) showIsland(`บันทึกไม่สำเร็จ: ${err.message}`, 'error');
+      return null;
+    } finally {
+      state.isSaving = false;
+    }
+  }
+
+  function startAutoSave() {
+    stopAutoSave();
+    state.autoSaveTimer = setInterval(() => {
+      if (state.isDirty && state.currentPage === 'editor' && state.user && !state.isSaving) {
+        saveCurrentDocument(false, true);
+      }
+    }, 5000);
+  }
+
+  function stopAutoSave() {
+    if (state.autoSaveTimer) {
+      clearInterval(state.autoSaveTimer);
+      state.autoSaveTimer = null;
+    }
+  }
+
+  /* ==================== FACT & QUALITY VERIFICATION + SOURCE DRAWER (v2) ==================== */
+  function renderSourceDrawer() {
+    const src = (state.currentDoc.transcript_text || state.currentDoc.source_text || '').trim();
+    const contentEl = $('source-drawer-content');
+    const metaEl = $('source-drawer-meta');
+    if (!contentEl) return;
+    if (!src) {
+      contentEl.textContent = 'ยังไม่มีข้อความต้นฉบับหรือไฟล์ถอดเสียงที่ผูกกับเอกสารนี้';
+      if (metaEl) metaEl.textContent = 'ไม่มีต้นฉบับ';
+      return;
+    }
+    contentEl.textContent = src;
+    if (metaEl) {
+      metaEl.textContent = `${countWords(src).toLocaleString()} คำ · ${src.length.toLocaleString()} ตัวอักษร`;
+    }
+  }
+
+  function setScoreBar(barId, labelId, value) {
+    const num = Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
+    const bar = $(barId);
+    const lbl = $(labelId);
+    if (lbl) lbl.textContent = `${num}%`;
+    if (bar) {
+      bar.style.width = `${num}%`;
+      bar.className = `meter-fill ${num >= 80 ? 'ok' : num >= 60 ? 'warn' : 'err'}`;
+    }
+  }
+
+  function renderVerifyList(sectionId, listId, items) {
+    const sec = $(sectionId);
+    const ul = $(listId);
+    if (!sec || !ul) return;
+    const arr = Array.isArray(items) ? items.filter(Boolean) : [];
+    if (!arr.length) {
+      sec.classList.add('hidden');
+      ul.innerHTML = '';
+      return;
+    }
+    sec.classList.remove('hidden');
+    ul.innerHTML = arr.map((item) => `<li>${escapeHtml(item)}</li>`).join('');
+  }
+
+  function renderVerificationResults(data) {
+    state.lastVerification = data;
+    $('verify-empty-state').classList.add('hidden');
+    $('verify-results-wrap').classList.remove('hidden');
+
+    const total = Math.round(Number(data?.score ?? 0));
+    $('v-score-total').textContent = `${total} / 100`;
+    setScoreBar('v-bar-acc', 'v-score-acc', data?.accuracy_score ?? total);
+    setScoreBar('v-bar-comp', 'v-score-comp', data?.completeness_score ?? total);
+    setScoreBar('v-bar-nat', 'v-score-nat', data?.naturalness_score ?? total);
+
+    renderVerifyList('v-section-warnings', 'v-list-warnings', data?.warnings);
+    renderVerifyList('v-section-missing', 'v-list-missing', data?.missing_points);
+    renderVerifyList('v-section-suggestions', 'v-list-suggestions', data?.suggestions);
+    renderVerifyList('v-section-verified', 'v-list-verified', data?.verified_points);
+  }
+
+  async function verifyCurrentDocument() {
+    if (!state.currentDoc.id || state.isDirty) {
+      await saveCurrentDocument(false, true);
+    }
+    if (!state.currentDoc.id) {
+      showIsland('กรุณาบันทึกเอกสารก่อนตรวจสอบความถูกต้อง', 'error');
+      return;
+    }
+    openVerifyDrawer('verify');
+    showIsland('กำลังตรวจสอบความถูกต้องเทียบต้นฉบับ...', 'loading');
+    const btn1 = $('btn-run-verify-inside');
+    const btn2 = $('btn-rerun-verify');
+    if (btn1) btn1.disabled = true;
+    if (btn2) btn2.disabled = true;
+
+    try {
+      const body = {};
+      const src = (state.currentDoc.transcript_text || state.currentDoc.source_text || '').trim();
+      if (src) body.source_text = src;
+      const res = await api(`/api/documents/${state.currentDoc.id}/verify`, {
+        method: 'POST',
+        body,
+      });
+      renderVerificationResults(res);
+      showIsland(`ตรวจสอบเสร็จสิ้น — คะแนนรวม ${Math.round(res?.score ?? 0)}/100`, 'success', 3200);
+    } catch (err) {
+      showIsland(`ตรวจสอบไม่สำเร็จ: ${err.message}`, 'error', 4200);
+    } finally {
+      if (btn1) btn1.disabled = false;
+      if (btn2) btn2.disabled = false;
+    }
+  }
+
+  async function autoRefineDocument() {
+    if (!state.currentDoc.id) return;
+    const btn = $('btn-auto-refine');
+    btn.disabled = true;
+    showIsland('กำลังปรับปรุงเอกสารตามผลตรวจ (Auto-Refine)...', 'loading');
+
+    try {
+      const v = state.lastVerification || {};
+      const res = await api(`/api/documents/${state.currentDoc.id}/refine`, {
+        method: 'POST',
+        body: {
+          missing_points: v.missing_points || [],
+          warnings: v.warnings || [],
+          suggestions: v.suggestions || [],
+          source_text: (state.currentDoc.transcript_text || state.currentDoc.source_text || '').trim() || undefined,
+        },
+      });
+      const doc = res?.document || res;
+      if (doc && doc.content_html) {
+        const keepSrc = state.currentDoc.source_text;
+        const keepTrans = state.currentDoc.transcript_text;
+        loadDocIntoEditor({
+          ...doc,
+          source_text: doc.source_text || keepSrc,
+          transcript_text: doc.transcript_text || keepTrans,
+        });
+      }
+      showIsland('ปรับปรุงเอกสารและบันทึกเวอร์ชันใหม่แล้ว', 'success', 3400);
+      loadDocuments(true);
+    } catch (err) {
+      showIsland(`ปรับปรุงเอกสารไม่สำเร็จ: ${err.message}`, 'error', 4500);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* Rich Editor Formatting */
+  function execEditorCmd(cmd, val = null) {
+    const editor = $('a4-editor');
+    editor.focus();
+    if (cmd === 'formatBlock' && val) {
+      document.execCommand('formatBlock', false, `<${val}>`);
+    } else {
+      document.execCommand(cmd, false, val);
+    }
+    markDocDirty();
+  }
+
+  function insertTable3x3() {
+    const html = `
+      <table>
+        <thead>
+          <tr><th>หัวข้อ 1</th><th>หัวข้อ 2</th><th>หัวข้อ 3</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>ข้อมูล 1.1</td><td>ข้อมูล 1.2</td><td>ข้อมูล 1.3</td></tr>
+          <tr><td>ข้อมูล 2.1</td><td>ข้อมูล 2.2</td><td>ข้อมูล 2.3</td></tr>
+        </tbody>
+      </table><p><br></p>
+    `;
+    $('a4-editor').focus();
+    document.execCommand('insertHTML', false, html);
+    markDocDirty();
+  }
+
+  function insertDivider() {
+    $('a4-editor').focus();
+    document.execCommand('insertHTML', false, '<hr /><p><br></p>');
+    markDocDirty();
+  }
+
+  /* In-Editor AI Assistant */
+  function captureEditorSelection() {
+    const sel = window.getSelection();
+    const editor = $('a4-editor');
+    if (!sel || sel.rangeCount === 0 || !editor) return;
+    const range = sel.getRangeAt(0);
+    if (editor.contains(range.commonAncestorContainer)) {
+      state.savedRange = range.cloneRange();
+      const selectedStr = sel.toString().trim();
+      $('ai-scope-hint').textContent = selectedStr
+        ? `(เลือกไว้ ${selectedStr.length} ตัวอักษร)`
+        : '(คลุมข้อความที่ต้องการ หรือทำทั้งเอกสาร)';
+    }
+  }
+
+  function hideAiPreview() {
+    state.pendingAi = null;
+    $('ai-assist-preview').classList.add('hidden');
+  }
+
+  async function runAiAssist(action, customPrompt = '') {
+    const editor = $('a4-editor');
+    let selectedText = '';
+    let hasSelection = false;
+
+    if (state.savedRange && !state.savedRange.collapsed) {
+      selectedText = state.savedRange.toString().trim();
+      hasSelection = selectedText.length > 0;
+    } else {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && editor.contains(sel.anchorNode) && !sel.isCollapsed) {
+        selectedText = sel.toString().trim();
+        state.savedRange = sel.getRangeAt(0).cloneRange();
+        hasSelection = selectedText.length > 0;
+      }
+    }
+
+    const sourceText = hasSelection ? selectedText : stripHtml(editor.innerHTML);
+    if (!sourceText && !customPrompt) {
+      showIsland('กรุณาพิมพ์เนื้อหาในเอกสารหรือคลุมข้อความก่อนใช้ AI', 'error');
+      return;
+    }
+
+    showIsland('กำลังเรียบเรียงข้อความด้วย AI...', 'loading');
+    try {
+      const res = await api('/api/ai/assist', {
+        method: 'POST',
+        body: {
+          action,
+          text: sourceText,
+          custom_prompt: customPrompt || undefined,
+        },
+      });
+      const resultHtml = res?.result_html || `<p>${escapeHtml(res?.result_text || '')}</p>`;
+      state.pendingAi = { resultHtml, hasSelection };
+      $('ai-preview-body').innerHTML = resultHtml;
+      $('ai-preview-latency').textContent = res?.ai_latency_ms
+        ? `${Math.round(res.ai_latency_ms)} ms`
+        : '';
+      $('ai-assist-preview').classList.remove('hidden');
+      showIsland('เรียบเรียงเสร็จแล้ว — ตรวจสอบและกดนำไปใช้', 'success', 2800);
+    } catch (err) {
+      showIsland(`AI ช่วยเขียนขัดข้อง: ${err.message}`, 'error', 4000);
+    }
+  }
+
+  function applyAiResult(mode) {
+    if (!state.pendingAi) return;
+    const editor = $('a4-editor');
+    const { resultHtml, hasSelection } = state.pendingAi;
+
+    if (mode === 'replace') {
+      if (hasSelection && state.savedRange) {
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(state.savedRange);
+        editor.focus();
+        document.execCommand('insertHTML', false, resultHtml);
+      } else {
+        editor.innerHTML = resultHtml;
+      }
+    } else {
+      editor.innerHTML += `<hr />${resultHtml}`;
+    }
+    hideAiPreview();
+    markDocDirty();
+    showIsland('นำผลลัพธ์จาก AI ไปใช้ในเอกสารแล้ว', 'success', 2200);
+  }
+
+  /* Versions Drawer */
+  async function loadVersions() {
+    if (!state.currentDoc.id) {
+      await saveCurrentDocument(true, true);
+    }
+    if (!state.currentDoc.id) {
+      showIsland('กรุณาบันทึกเอกสารก่อนดูประวัติเวอร์ชัน', 'error');
+      return;
+    }
+    openVersionsDrawer();
+    $('versions-list').innerHTML = '<div class="empty-mini">กำลังโหลดประวัติเวอร์ชัน...</div>';
+    try {
+      const res = await api(`/api/documents/${state.currentDoc.id}/versions`);
+      const list = Array.isArray(res) ? res : res?.versions || res?.items || [];
+      if (!list.length) {
+        $('versions-list').innerHTML = '<div class="empty-mini">ยังไม่มีประวัติเวอร์ชัน — กดปุ่ม "บันทึก" เพื่อสร้างเวอร์ชันใหม่</div>';
+        return;
+      }
+      $('versions-list').innerHTML = list
+        .map(
+          (v) => `
+          <div class="version-item">
+            <div class="version-item-top">
+              <span class="version-num">เวอร์ชัน v${escapeHtml(v.version_number ?? v.id)}</span>
+              <span class="version-time">${escapeHtml(formatDateTH(v.created_at))}</span>
+            </div>
+            <div class="version-title">${escapeHtml(v.title || 'ไม่มีชื่อ')}</div>
+            <button type="button" class="btn-outline xs" data-restore-version="${v.id}">กู้คืนเวอร์ชันนี้</button>
+          </div>`
+        )
+        .join('');
+    } catch (err) {
+      $('versions-list').innerHTML = `<div class="empty-mini">โหลดไม่สำเร็จ: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function restoreVersion(versionId) {
+    if (!state.currentDoc.id) return;
+    showIsland('กำลังกู้คืนเวอร์ชัน...', 'loading');
+    try {
+      const res = await api(`/api/documents/${state.currentDoc.id}/versions/${versionId}/restore`, {
+        method: 'POST',
+      });
+      const doc = res?.document || res;
+      if (doc) loadDocIntoEditor(doc);
+      closeVersionsDrawer();
+      showIsland('กู้คืนเวอร์ชันสำเร็จ', 'success');
+    } catch (err) {
+      showIsland(`กู้คืนไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  /* Share Modal */
+  async function openShareModal() {
+    if (!state.currentDoc.id || state.isDirty) {
+      await saveCurrentDocument(false, true);
+    }
+    if (!state.currentDoc.id) {
+      showIsland('ไม่สามารถบันทึกเอกสารเพื่อสร้างลิงก์แชร์ได้', 'error');
+      return;
+    }
+    updateShareModalUI(state.currentDoc.is_shared, state.currentDoc.share_token);
+    openModal('share-modal');
+  }
+
+  function updateShareModalUI(isShared, token) {
+    $('share-toggle-checkbox').checked = Boolean(isShared);
+    const box = $('share-link-box');
+    if (isShared && token) {
+      const url = `${window.location.origin}/share/${token}`;
+      $('share-url-input').value = url;
+      $('share-open-link').href = url;
+      box.classList.remove('hidden');
+    } else {
+      box.classList.add('hidden');
+    }
+  }
+
+  async function toggleShare(enabled) {
+    if (!state.currentDoc.id) return;
+    showIsland(enabled ? 'กำลังเปิดลิงก์แชร์สาธารณะ...' : 'กำลังปิดการแชร์...', 'loading');
+    try {
+      const res = await api(`/api/documents/${state.currentDoc.id}/share`, {
+        method: 'POST',
+        body: { is_shared: Boolean(enabled) },
+      });
+      const isShared = Boolean(res?.is_shared ?? enabled);
+      const token = res?.share_token || res?.document?.share_token || null;
+      state.currentDoc.is_shared = isShared;
+      state.currentDoc.share_token = token;
+      updateShareModalUI(isShared, token);
+      showIsland(isShared ? 'เปิดแชร์ลิงก์สาธารณะแล้ว' : 'ปิดการแชร์สาธารณะแล้ว', 'success');
+      loadDocuments(true);
+    } catch (err) {
+      $('share-toggle-checkbox').checked = !enabled;
+      showIsland(`ตั้งค่าแชร์ไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  /* Exports */
+  async function exportDocument(kind) {
+    $('export-dropdown').classList.add('hidden');
+    if (kind === 'pdf') {
+      const prevTitle = document.title;
+      document.title = ($('editor-doc-title').value || 'Sarup-AI-Document').trim();
+      showIsland('กำลังเปิดหน้าพิมพ์ / บันทึกเป็น PDF (A4 Prompt)...', 'info', 2200);
+      setTimeout(() => {
+        window.print();
+        document.title = prevTitle;
+      }, 120);
+      return;
+    }
+
+    if (!state.currentDoc.id || state.isDirty) {
+      await saveCurrentDocument(false, true);
+    }
+    if (!state.currentDoc.id) {
+      showIsland('กรุณาบันทึกเอกสารก่อนส่งออก', 'error');
+      return;
+    }
+
+    const label = kind === 'docx' ? 'DOCX' : 'Markdown';
+    showIsland(`กำลังส่งออกไฟล์ ${label}...`, 'loading');
+    try {
+      const res = await fetch(`/api/documents/${state.currentDoc.id}/export/${kind}`, {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeName = (state.currentDoc.title || `document-${state.currentDoc.id}`).replace(/[\\/:*?"<>|]/g, '_');
+      a.href = url;
+      a.download = `${safeName}.${kind}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showIsland(`ส่งออก ${label} สำเร็จ`, 'success', 2600);
+    } catch (err) {
+      showIsland(`ส่งออก ${label} ไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  /* ==================== PAGE 3: DOCUMENTS & FOLDERS ==================== */
+  async function loadFolders() {
+    try {
+      const res = await api('/api/folders');
+      state.folders = Array.isArray(res) ? res : res?.folders || res?.items || [];
+      renderFolderControls();
+    } catch (_) {
+      state.folders = [];
+    }
+  }
+
+  function renderFolderControls() {
+    const optionsHtml =
+      '<option value="">ไม่มีโฟลเดอร์ (หน้าหลัก)</option>' +
+      state.folders.map((f) => `<option value="${f.id}">${escapeHtml(f.name)}</option>`).join('');
+
+    const sumSel = $('sum-folder-select');
+    const edSel = $('editor-folder-select');
+    if (sumSel) {
+      const prev = sumSel.value;
+      sumSel.innerHTML = optionsHtml;
+      sumSel.value = prev;
+    }
+    if (edSel) {
+      edSel.innerHTML = optionsHtml;
+      edSel.value = state.currentDoc.folder_id ? String(state.currentDoc.folder_id) : '';
+    }
+
+    const pills = $('folder-pills-bar');
+    if (pills) {
+      pills.innerHTML =
+        `<button type="button" class="folder-pill ${state.activeFolderId === '' ? 'active' : ''}" data-folder-id="">ทั้งหมด</button>` +
+        state.folders
+          .map(
+            (f) => `
+          <button type="button" class="folder-pill ${String(state.activeFolderId) === String(f.id) ? 'active' : ''}" data-folder-id="${f.id}">
+            ${escapeHtml(f.name)}
+            <span class="folder-del-x" data-delete-folder="${f.id}" title="ลบโฟลเดอร์">✕</span>
+          </button>`
+          )
+          .join('');
+    }
+  }
+
+  async function loadDocuments(silent = false) {
+    try {
+      const params = new URLSearchParams();
+      if (state.activeFolderId) params.set('folder_id', state.activeFolderId);
+      if (state.docsSearch) params.set('search', state.docsSearch);
+      const q = params.toString() ? `?${params.toString()}` : '';
+      const res = await api(`/api/documents${q}`);
+      state.documents = Array.isArray(res) ? res : res?.documents || res?.items || [];
+      $('nav-docs-count').textContent = String(state.documents.length);
+      renderDocsGrid();
+      renderRecentDocs();
+    } catch (err) {
+      if (!silent) {
+        $('docs-grid').innerHTML = `<div class="empty-state surface-card"><div class="empty-title">โหลดเอกสารไม่สำเร็จ: ${escapeHtml(err.message)}</div></div>`;
+      }
+    }
+  }
+
+  function sourceLabel(src) {
+    const map = {
+      text: 'ข้อความ',
+      file: 'ไฟล์เอกสาร',
+      url: 'ลิงก์เว็บ',
+      audio: 'เสียง / ถอดเสียง',
+      template: 'เทมเพลต',
+      manual: 'สร้างเอง',
+    };
+    return map[src] || src || 'เอกสาร';
+  }
+
+  function renderDocsGrid() {
+    const grid = $('docs-grid');
+    if (!grid) return;
+    if (!state.documents.length) {
+      grid.innerHTML = `
+        <div class="empty-state surface-card">
+          <div class="empty-title">ยังไม่มีเอกสารในมุมมองนี้</div>
+          <p class="card-desc">เริ่มสรุปเนื้อหาด้วย AI หรือสร้างเอกสาร A4 ใหม่ได้เลย</p>
+        </div>`;
+      return;
+    }
+
+    const folderMap = new Map(state.folders.map((f) => [String(f.id), f.name]));
+    grid.innerHTML = state.documents
+      .map((doc) => {
+        const fname = doc.folder_id ? folderMap.get(String(doc.folder_id)) : '';
+        const snippet = (doc.content_text || stripHtml(doc.content_html || '')).slice(0, 140) || 'ไม่มีเนื้อหาตัวอย่าง';
+        return `
+          <article class="surface-card doc-card">
+            <div>
+              <div class="doc-card-badges">
+                <span class="pill-badge">${escapeHtml(sourceLabel(doc.source_type))}</span>
+                ${fname ? `<span class="pill-badge">${escapeHtml(fname)}</span>` : ''}
+                ${doc.is_shared ? '<span class="pill-badge ok">แชร์สาธารณะ</span>' : ''}
+              </div>
+              <h4 class="doc-card-title" style="margin-top:8px;">${escapeHtml(doc.title || 'เอกสารไม่มีชื่อ')}</h4>
+              <p class="doc-card-snippet" style="margin-top:6px;">${escapeHtml(snippet)}</p>
+            </div>
+            <div class="doc-card-footer">
+              <span class="doc-card-time">${escapeHtml(formatDateTH(doc.updated_at || doc.created_at))}</span>
+              <div class="doc-card-actions">
+                <button type="button" class="btn-primary xs" data-open-doc="${doc.id}">เปิดแก้ไข</button>
+                <button type="button" class="btn-ghost xs danger-text" data-delete-doc="${doc.id}">ลบ</button>
+              </div>
+            </div>
+          </article>`;
+      })
+      .join('');
+  }
+
+  function renderRecentDocs() {
+    const list = $('recent-docs-list');
+    if (!list) return;
+    const top5 = state.documents.slice(0, 5);
+    if (!top5.length) {
+      list.innerHTML = '<div class="empty-mini">ยังไม่มีเอกสารล่าสุด</div>';
+      return;
+    }
+    list.innerHTML = top5
+      .map(
+        (d) => `
+        <button type="button" class="recent-doc-item" data-open-doc="${d.id}">
+          <span class="recent-doc-title">${escapeHtml(d.title || 'เอกสารไม่มีชื่อ')}</span>
+          <span class="recent-doc-time">${escapeHtml(formatDateTH(d.updated_at || d.created_at))}</span>
+        </button>`
+      )
+      .join('');
+  }
+
+  async function deleteDocument(docId) {
+    if (!window.confirm('ต้องการลบเอกสารนี้ใช่หรือไม่?')) return;
+    showIsland('กำลังลบเอกสาร...', 'loading');
+    try {
+      await api(`/api/documents/${docId}`, { method: 'DELETE' });
+      if (String(state.currentDoc.id) === String(docId)) {
+        state.currentDoc.id = null;
+        $('editor-doc-id-badge').textContent = 'ร่างใหม่';
+      }
+      showIsland('ลบเอกสารเรียบร้อยแล้ว', 'success');
+      loadDocuments();
+    } catch (err) {
+      showIsland(`ลบเอกสารไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  async function deleteFolder(folderId) {
+    if (!window.confirm('ต้องการลบโฟลเดอร์นี้ใช่หรือไม่? (เอกสารภายในจะไม่ถูกลบ)')) return;
+    try {
+      await api(`/api/folders/${folderId}`, { method: 'DELETE' });
+      if (String(state.activeFolderId) === String(folderId)) state.activeFolderId = '';
+      showIsland('ลบโฟลเดอร์แล้ว', 'success');
+      await loadFolders();
+      loadDocuments();
+    } catch (err) {
+      showIsland(`ลบโฟลเดอร์ไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  /* ==================== PAGE 4: TEMPLATES LIBRARY ==================== */
+  async function loadTemplates() {
+    try {
+      const res = await api('/api/templates');
+      state.templates = Array.isArray(res) ? res : res?.templates || res?.items || [];
+      renderTemplateCategories();
+      renderTemplatesGrid();
+      renderSummarizerTemplateDropdown();
+    } catch (err) {
+      $('templates-grid').innerHTML = `<div class="empty-state surface-card"><div class="empty-title">โหลดเทมเพลตไม่สำเร็จ: ${escapeHtml(err.message)}</div></div>`;
+    }
+  }
+
+  function renderSummarizerTemplateDropdown() {
+    const sel = $('sum-template-select');
+    if (!sel) return;
+    const prev = sel.value;
+    const primaryTpl = state.templates.find((t) => t.is_primary) || state.templates.find((t) => isPoonpholTemplate(t));
+
+    sel.innerHTML =
+      '<option value="">ไม่ต้องใช้เทมเพลต (จัดโครงสร้างอัตโนมัติ)</option>' +
+      state.templates
+        .map((t) => {
+          const prefix = t.is_primary ? '★ [หลัก] ' : '';
+          return `<option value="${t.id}">${prefix}${escapeHtml(t.name)}${t.category ? ` (${escapeHtml(t.category)})` : ''}</option>`;
+        })
+        .join('');
+
+    if (prev && state.templates.some((t) => String(t.id) === String(prev))) {
+      sel.value = prev;
+    } else if (!state.templateUserChanged && primaryTpl) {
+      sel.value = String(primaryTpl.id);
+      const toneSel = $('sum-tone');
+      if (toneSel && !state.toneUserChanged) {
+        toneSel.value = 'corporate_memo';
+      }
+    } else {
+      sel.value = prev;
+    }
+  }
+
+  function renderTemplateCategories() {
+    const cats = [...new Set(state.templates.map((t) => t.category).filter(Boolean))];
+    const bar = $('template-category-pills');
+    if (!bar) return;
+    bar.innerHTML =
+      `<button type="button" class="folder-pill ${state.activeTemplateCat === '' ? 'active' : ''}" data-category="">ทั้งหมด</button>` +
+      cats
+        .map(
+          (c) =>
+            `<button type="button" class="folder-pill ${state.activeTemplateCat === c ? 'active' : ''}" data-category="${escapeHtml(c)}">${escapeHtml(c)}</button>`
+        )
+        .join('');
+  }
+
+  function renderTemplatesGrid() {
+    const grid = $('templates-grid');
+    if (!grid) return;
+    const items = state.activeTemplateCat
+      ? state.templates.filter((t) => t.category === state.activeTemplateCat)
+      : state.templates;
+
+    if (!items.length) {
+      grid.innerHTML = '<div class="empty-state surface-card"><div class="empty-title">ยังไม่มีเทมเพลตในหมวดหมู่นี้</div></div>';
+      return;
+    }
+
+    grid.innerHTML = items
+      .map((tpl) => {
+        const canDel = !tpl.is_global || state.user?.role === 'admin';
+        const isCorp = isPoonpholTemplate(tpl);
+        const corpPreviewHtml = isCorp
+          ? `
+            <div class="tpl-corp-preview" aria-hidden="true">
+              <span class="tpl-corp-logos">
+                <span class="tpl-corp-poonphol">Poonphol</span>
+                <span class="tpl-corp-group">group</span>
+                <span class="tpl-corp-sep">|</span>
+                <span class="tpl-corp-cook">กุ๊ก</span>
+              </span>
+              <span class="tpl-corp-tag">#NET ZERO TO SUSTAINABILITY</span>
+            </div>`
+          : '';
+        return `
+          <article class="surface-card template-card ${tpl.is_primary ? 'is-primary-tpl' : ''}">
+            <div>
+              ${corpPreviewHtml}
+              <div class="doc-card-badges">
+                ${isCorp ? '<span class="pill-badge corp">เทมเพลตหลักองค์กร</span>' : ''}
+                <span class="pill-badge">${escapeHtml(tpl.category || 'ทั่วไป')}</span>
+                ${tpl.is_global && !isCorp ? '<span class="pill-badge">มาตรฐานระบบ</span>' : !tpl.is_global ? '<span class="pill-badge ok">กำหนดเอง</span>' : ''}
+              </div>
+              <h4 class="doc-card-title" style="margin-top:8px;">${escapeHtml(tpl.name)}</h4>
+              <p class="doc-card-snippet" style="margin-top:6px;">${escapeHtml(tpl.description || stripHtml(tpl.content_html).slice(0, 120))}</p>
+            </div>
+            <div class="doc-card-footer">
+              <button type="button" class="btn-primary xs" data-use-template="${tpl.id}">ใช้เทมเพลตนี้</button>
+              ${canDel ? `<button type="button" class="btn-ghost xs danger-text" data-delete-template="${tpl.id}">ลบ</button>` : ''}
+            </div>
+          </article>`;
+      })
+      .join('');
+  }
+
+  async function useTemplate(templateId) {
+    const tpl = state.templates.find((t) => String(t.id) === String(templateId));
+    if (!tpl) return;
+
+    const today = formatTodayTH();
+    const todayBE = formatTodayThaiBE();
+    const author = state.user?.display_name || state.user?.username || 'ผู้ใช้งาน';
+    const title = tpl.name || 'เอกสารจากเทมเพลต';
+    const html = (tpl.content_html || '')
+      .replace(/\{\{\s*date_th\s*\}\}/gi, escapeHtml(todayBE))
+      .replace(/\{\{\s*date\s*\}\}/gi, escapeHtml(today))
+      .replace(/\{\{\s*author\s*\}\}/gi, escapeHtml(author))
+      .replace(/\{\{\s*title\s*\}\}/gi, escapeHtml(title));
+
+    showIsland('กำลังสร้างเอกสารจากเทมเพลต...', 'loading');
+    try {
+      const res = await api('/api/documents', {
+        method: 'POST',
+        body: {
+          title,
+          content_html: html,
+          content_text: stripHtml(html),
+          source_type: 'template',
+          page_orientation: 'portrait',
+        },
+      });
+      const doc = res?.document || res;
+      loadDocIntoEditor(doc);
+      navigateTo('editor');
+      loadDocuments(true);
+      showIsland('สร้างเอกสารจากเทมเพลตเรียบร้อย', 'success');
+    } catch (err) {
+      showIsland(`สร้างเอกสารไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  async function deleteTemplate(templateId) {
+    if (!window.confirm('ต้องการลบเทมเพลตนี้ใช่หรือไม่?')) return;
+    try {
+      await api(`/api/templates/${templateId}`, { method: 'DELETE' });
+      showIsland('ลบเทมเพลตเรียบร้อยแล้ว', 'success');
+      loadTemplates();
+    } catch (err) {
+      showIsland(`ลบเทมเพลตไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  /* ==================== PAGE 5: HEALTH & ADMIN ==================== */
+  async function loadHealth() {
+    const t0 = performance.now();
+    try {
+      const data = await api('/api/health');
+      const rtt = Math.round(performance.now() - t0);
+
+      const backendInfo = data?.checks?.backend || data?.backend || {};
+      const backendOk = backendInfo.ok !== false && data?.status !== 'error';
+      const dbInfo = data?.checks?.database || data?.database || {};
+      const aiInfo = data?.checks?.ai_gateway || data?.ai_gateway || {};
+
+      const dbOk = dbInfo.ok === true || dbInfo.status === 'ok' || dbInfo.status === 'connected';
+      const aiOk = aiInfo.ok === true || aiInfo.status === 'ok' || aiInfo.status === 'connected';
+
+      setHealthCard('backend', backendOk, `FastAPI v${backendInfo.version || '2.0'}`, `${rtt} ms RTT`);
+      setHealthCard(
+        'db',
+        dbOk,
+        dbInfo.db || dbInfo.engine || dbInfo.host || 'db.nutthawut.dev / sarup_db',
+        dbInfo.latency_ms != null ? `${Math.round(dbInfo.latency_ms)} ms` : dbOk ? 'Connected' : dbInfo.error || 'Error'
+      );
+      setHealthCard(
+        'ai',
+        aiOk,
+        aiInfo.model || aiInfo.base_url || 'ai.nutthawut.dev/v1',
+        aiInfo.latency_ms != null ? `${Math.round(aiInfo.latency_ms)} ms` : aiOk ? 'Ready' : aiInfo.error || 'Error'
+      );
+
+      const allOk = backendOk && dbOk && aiOk;
+      $('topbar-health-dot').className = `health-dot ${allOk ? 'ok' : 'err'}`;
+      $('topbar-health-text').textContent = allOk ? 'ระบบปกติ (3/3)' : 'ตรวจสอบสถานะระบบ';
+    } catch (err) {
+      setHealthCard('backend', false, 'ไม่สามารถติดต่อเซิร์ฟเวอร์', err.message);
+      $('topbar-health-dot').className = 'health-dot err';
+      $('topbar-health-text').textContent = 'เซิร์ฟเวอร์ขัดข้อง';
+    }
+  }
+
+  function setHealthCard(key, ok, detail, metric) {
+    const statusEl = $(`hc-${key}-status`);
+    const detailEl = $(`hc-${key}-detail`);
+    const metricEl = $(`hc-${key}-latency`);
+    if (statusEl) {
+      statusEl.textContent = ok ? 'ปกติ' : 'ขัดข้อง';
+      statusEl.className = `status-pill ${ok ? 'ok' : 'err'}`;
+    }
+    if (detailEl) detailEl.textContent = detail || '—';
+    if (metricEl) metricEl.textContent = metric || '—';
+  }
+
+  async function loadAdminOverview() {
+    try {
+      const data = await api('/api/admin/overview');
+      const stats = data?.stats || data || {};
+      $('kpi-users').textContent = String(stats.total_users ?? stats.users_count ?? 0);
+      $('kpi-docs').textContent = String(stats.total_documents ?? stats.documents_count ?? 0);
+      $('kpi-jobs').textContent = String(stats.total_summary_jobs ?? stats.total_jobs ?? stats.summary_jobs_count ?? 0);
+      const avgLat = stats.avg_ai_latency_ms ?? stats.avg_latency_ms ?? 0;
+      $('kpi-latency').textContent = `${Math.round(avgLat)} ms`;
+
+      const logs = data?.recent_logs || data?.system_logs || data?.logs || [];
+      const tbody = $('admin-logs-tbody');
+      if (!logs.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted-cell">ยังไม่มีบันทึกการทำงาน</td></tr>';
+        return;
+      }
+      tbody.innerHTML = logs
+        .map(
+          (l) => `
+          <tr>
+            <td class="mono-text">${escapeHtml(formatDateTH(l.created_at))}</td>
+            <td><strong>${escapeHtml(l.action || '—')}</strong></td>
+            <td><span class="status-pill ${(l.status_code || 200) < 400 ? 'ok' : 'err'}">${escapeHtml(l.status_code ?? 200)}</span></td>
+            <td class="mono-text">${l.ai_latency_ms != null ? `${Math.round(l.ai_latency_ms)} ms` : '—'}</td>
+            <td>${escapeHtml(l.details || '—')}</td>
+          </tr>`
+        )
+        .join('');
+    } catch (_) {
+      // ignore if non-admin
+    }
+  }
+
+  async function loadAdminUsers() {
+    try {
+      const res = await api('/api/admin/users');
+      const users = Array.isArray(res) ? res : res?.users || res?.items || [];
+      const tbody = $('admin-users-tbody');
+      if (!users.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="muted-cell">ไม่พบผู้ใช้งาน</td></tr>';
+        return;
+      }
+      tbody.innerHTML = users
+        .map((u) => {
+          const isActive = u.is_active !== false && u.is_active !== 0;
+          const isSelf = state.user && String(state.user.id) === String(u.id);
+          return `
+            <tr>
+              <td class="mono-text">#${u.id}</td>
+              <td><strong>${escapeHtml(u.username)}</strong></td>
+              <td>${escapeHtml(u.display_name || '—')}<br><span class="meta-hint">${escapeHtml(u.email || '')}</span></td>
+              <td><span class="pill-badge">${escapeHtml(u.role)}</span></td>
+              <td><span class="status-pill ${isActive ? 'ok' : 'err'}">${isActive ? 'ใช้งานอยู่' : 'ปิดใช้งาน'}</span></td>
+              <td>
+                ${
+                  isSelf
+                    ? '<span class="meta-hint">บัญชีปัจจุบัน</span>'
+                    : `
+                  <button type="button" class="btn-outline xs" data-toggle-role="${u.id}" data-next-role="${u.role === 'admin' ? 'user' : 'admin'}">
+                    สลับเป็น ${u.role === 'admin' ? 'User' : 'Admin'}
+                  </button>
+                  <button type="button" class="btn-ghost xs" data-toggle-active="${u.id}" data-next-active="${isActive ? '0' : '1'}">
+                    ${isActive ? 'ระงับ' : 'เปิดใช้'}
+                  </button>`
+                }
+              </td>
+            </tr>`;
+        })
+        .join('');
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  async function loadAdminSettings() {
+    try {
+      const res = await api('/api/admin/settings');
+      const s = res?.settings || res || {};
+      $('set-ai-base-url').value = s.ai_base_url || s.SARUP_AI_BASE_URL || 'https://ai.nutthawut.dev/v1';
+      $('set-ai-model').value = s.ai_model || s.SARUP_AI_MODEL || 'qwen2.5:7b';
+      $('set-system-prompt').value = s.prompt_executive || s.system_prompt || '';
+      $('set-ai-api-key').value = '';
+      if (s.ai_api_key_masked || s.has_ai_api_key || s.has_api_key) {
+        $('set-ai-key-hint').textContent = `คีย์ปัจจุบัน: ${s.ai_api_key_masked || 'ตั้งค่าแล้ว (ซ่อนไว้)'}`;
+      }
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  /* ==================== EVENT BINDINGS ==================== */
+  function bindEvents() {
+    ['btn-auth-theme', 'btn-theme-toggle', 'btn-mobile-theme'].forEach((id) => {
+      $(id)?.addEventListener('click', toggleTheme);
+    });
+
+    $('btn-toggle-sidebar')?.addEventListener('click', () => {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      applySidebarState();
+    });
+
+    $('sidebar-brand-click')?.addEventListener('click', () => navigateTo('summarize'));
+
+    // Auth tabs
+    document.querySelectorAll('[data-auth-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.authTab;
+        document.querySelectorAll('[data-auth-tab]').forEach((b) => b.classList.toggle('active', b === btn));
+        $('login-form').classList.toggle('hidden', tab !== 'login');
+        $('register-form').classList.toggle('hidden', tab !== 'register');
+      });
+    });
+
+    // Login
+    $('login-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = $('login-error');
+      errEl.classList.add('hidden');
+      const btn = $('btn-login-submit');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/auth/login', {
+          method: 'POST',
+          body: {
+            username: $('login-username').value.trim(),
+            password: $('login-password').value,
+          },
+        });
+        showIsland('เข้าสู่ระบบสำเร็จ', 'success', 2000);
+        showAppShell(res?.user || res);
+      } catch (err) {
+        errEl.textContent = err.message || 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง';
+        errEl.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Register
+    $('register-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = $('register-error');
+      errEl.classList.add('hidden');
+      const btn = $('btn-register-submit');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/auth/register', {
+          method: 'POST',
+          body: {
+            username: $('reg-username').value.trim(),
+            display_name: $('reg-display-name').value.trim() || undefined,
+            email: $('reg-email').value.trim() || undefined,
+            password: $('reg-password').value,
+          },
+        });
+        showIsland('สมัครสมาชิกสำเร็จ', 'success', 2400);
+        showAppShell(res?.user || res);
+      } catch (err) {
+        errEl.textContent = err.message || 'ไม่สามารถสมัครสมาชิกได้';
+        errEl.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Logout
+    ['btn-logout', 'btn-mobile-logout'].forEach((id) => {
+      $(id)?.addEventListener('click', async () => {
+        try {
+          await api('/api/auth/logout', { method: 'POST' });
+        } catch (_) {
+          // ignore
+        }
+        showIsland('ออกจากระบบแล้ว', 'info', 2000);
+        showAuthScreen();
+      });
+    });
+
+    // Profile / Change Password
+    $('btn-open-profile')?.addEventListener('click', () => {
+      $('cp-error').classList.add('hidden');
+      $('change-password-form').reset();
+      openModal('password-modal');
+    });
+
+    $('change-password-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = $('cp-error');
+      errEl.classList.add('hidden');
+      try {
+        await api('/api/auth/change-password', {
+          method: 'POST',
+          body: {
+            current_password: $('cp-current').value,
+            new_password: $('cp-new').value,
+          },
+        });
+        closeModal('password-modal');
+        showIsland('เปลี่ยนรหัสผ่านสำเร็จ', 'success');
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
+    });
+
+    // Navigation
+    document.querySelectorAll('[data-page]').forEach((btn) => {
+      btn.addEventListener('click', () => navigateTo(btn.dataset.page));
+    });
+    $('btn-topbar-health')?.addEventListener('click', () => navigateTo('admin'));
+    $('btn-goto-all-docs')?.addEventListener('click', () => navigateTo('docs'));
+    $('btn-sidebar-new-doc')?.addEventListener('click', createBlankEditorDoc);
+    $('btn-docs-new-doc')?.addEventListener('click', createBlankEditorDoc);
+    $('btn-editor-new')?.addEventListener('click', createBlankEditorDoc);
+
+    // Summarizer source & mode
+    document.querySelectorAll('.source-switcher .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => setSumSource(btn.dataset.source));
+    });
+    document.querySelectorAll('#mode-cards-grid .mode-card').forEach((card) => {
+      card.addEventListener('click', () => setSumMode(card.dataset.mode));
+    });
+    $('sum-template-select')?.addEventListener('change', (e) => {
+      state.templateUserChanged = true;
+      const chosen = state.templates.find((t) => String(t.id) === String(e.target.value));
+      const toneSel = $('sum-tone');
+      if (chosen && isPoonpholTemplate(chosen) && toneSel) {
+        toneSel.value = 'corporate_memo';
+        showIsland('เลือกเทมเพลต Poonphol Group — ปรับโทนเป็นบันทึกข้อความองค์กรแล้ว', 'info', 2600);
+      }
+    });
+    $('sum-tone')?.addEventListener('change', () => {
+      state.toneUserChanged = true;
+    });
+
+    $('sum-text-input')?.addEventListener('input', updateSumTextStats);
+    $('btn-clear-text')?.addEventListener('click', () => {
+      $('sum-text-input').value = '';
+      updateSumTextStats();
+    });
+    $('btn-paste-sample')?.addEventListener('click', () => {
+      $('sum-text-input').value =
+        'การประชุมวางแผนพัฒนาแพลตฟอร์ม Sarup AI ประจำไตรมาส 2/2026\n' +
+        'ผู้เข้าร่วม: คุณณัฐวุฒิ (Product Lead), ทีมพัฒนา Backend, ทีมออกแบบ Editorial UI\n' +
+        'สรุปสาระสำคัญ: ทีมเห็นพ้องในการอัปเกรดระบบเป็นเวอร์ชัน 2 ให้รองรับการอัปโหลดไฟล์เสียงทุกฟอร์แมต (.mp3, .m4a, .wav, .mp4) เพื่อถอดเสียงพร้อมเวลา [MM:SS] การอัปโหลดเอกสารตัวอย่างขององค์กรเป็นเทมเพลต และระบบตรวจสอบความถูกต้อง (Fact Verification) เทียบกับต้นฉบับ\n' +
+        'กำหนดการดำเนินงาน:\n' +
+        '1. ทีม Backend ติดตั้ง ffmpeg และ faster-whisper พร้อมเปิด endpoint ถอดเสียงและตรวจสอบความถูกต้องภายในสัปดาห์นี้\n' +
+        '2. ทีม Frontend ปรับโฉมหน้าตาแบบ Editorial Minimalist เน้นความเรียบหรู อ่านสบายตา รองรับ Galaxy Z Fold 7\n' +
+        '3. ทีม QA ตรวจสอบคุณภาพการสรุปภาษาไทยและการส่งออกไฟล์ DOCX/PDF แบบครบวงจร';
+      updateSumTextStats();
+    });
+
+    // Document File Dropzone
+    const dz = $('file-dropzone');
+    const fileInput = $('sum-file-input');
+    dz?.addEventListener('click', () => fileInput.click());
+    dz?.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
+    dz?.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+    dz?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dz.classList.remove('dragover');
+      if (e.dataTransfer?.files?.length) handleSelectedFile(e.dataTransfer.files[0]);
+    });
+    fileInput?.addEventListener('change', () => {
+      if (fileInput.files?.length) handleSelectedFile(fileInput.files[0]);
+    });
+    $('btn-remove-file')?.addEventListener('click', clearSelectedFile);
+
+    // All-Format Audio Dropzone (v2)
+    const adz = $('audio-dropzone');
+    const audioInput = $('sum-audio-file-input');
+    adz?.addEventListener('click', () => audioInput.click());
+    adz?.addEventListener('dragover', (e) => { e.preventDefault(); adz.classList.add('dragover'); });
+    adz?.addEventListener('dragleave', () => adz.classList.remove('dragover'));
+    adz?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      adz.classList.remove('dragover');
+      if (e.dataTransfer?.files?.length) handleSelectedAudioFile(e.dataTransfer.files[0]);
+    });
+    audioInput?.addEventListener('change', () => {
+      if (audioInput.files?.length) handleSelectedAudioFile(audioInput.files[0]);
+    });
+    $('btn-remove-audio-file')?.addEventListener('click', clearSelectedAudioFile);
+    $('btn-transcribe-first')?.addEventListener('click', transcribeAudioFirst);
+
+    // Voice Recording
+    $('btn-toggle-mic')?.addEventListener('click', toggleVoiceRecording);
+    $('btn-clear-audio')?.addEventListener('click', () => { $('sum-audio-transcript').value = ''; });
+
+    // Run summarize
+    $('btn-run-summarize')?.addEventListener('click', runSummarize);
+
+    // Editor controls
+    $('editor-doc-title')?.addEventListener('input', markDocDirty);
+    $('editor-folder-select')?.addEventListener('change', markDocDirty);
+    $('a4-editor')?.addEventListener('input', markDocDirty);
+    $('a4-editor')?.addEventListener('mouseup', captureEditorSelection);
+    $('a4-editor')?.addEventListener('keyup', captureEditorSelection);
+
+    // Slash command `/ai <prompt>`
+    $('a4-editor')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        const sel = window.getSelection();
+        const node = sel?.anchorNode;
+        const text = node?.textContent || '';
+        const trimmed = text.trim();
+        if (trimmed.toLowerCase().startsWith('/ai ')) {
+          e.preventDefault();
+          const prompt = trimmed.slice(4).trim();
+          if (node.nodeType === Node.TEXT_NODE) node.textContent = '';
+          if (prompt) runAiAssist('custom', prompt);
+        }
+      }
+    });
+
+    // Formatting toolbar
+    document.querySelectorAll('.editor-toolbar [data-cmd]').forEach((btn) => {
+      btn.addEventListener('mousedown', (e) => e.preventDefault());
+      btn.addEventListener('click', () => execEditorCmd(btn.dataset.cmd, btn.dataset.val || null));
+    });
+    $('btn-insert-table')?.addEventListener('click', insertTable3x3);
+    $('btn-insert-hr')?.addEventListener('click', insertDivider);
+    $('btn-toggle-orientation')?.addEventListener('click', () => {
+      applyOrientation(state.currentDoc.page_orientation === 'landscape' ? 'portrait' : 'landscape');
+      markDocDirty();
+    });
+    $('btn-focus-mode')?.addEventListener('click', () => setFocusMode(!state.focusMode));
+    $('btn-exit-focus')?.addEventListener('click', () => setFocusMode(false));
+
+    // AI Assistant bar
+    document.querySelectorAll('.ai-chip[data-ai-action]').forEach((chip) => {
+      chip.addEventListener('click', () => runAiAssist(chip.dataset.aiAction));
+    });
+    $('btn-ai-inline-run')?.addEventListener('click', () => {
+      const raw = ($('ai-inline-prompt').value || '').trim();
+      if (!raw) {
+        showIsland('กรุณาพิมพ์คำสั่งให้ AI ก่อน', 'error');
+        return;
+      }
+      runAiAssist('custom', raw.replace(/^\/ai\s+/i, ''));
+    });
+    $('ai-inline-prompt')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); $('btn-ai-inline-run').click(); }
+    });
+    $('btn-ai-apply-replace')?.addEventListener('click', () => applyAiResult('replace'));
+    $('btn-ai-apply-append')?.addEventListener('click', () => applyAiResult('append'));
+    $('btn-ai-discard')?.addEventListener('click', hideAiPreview);
+
+    // Verification & Source Drawer (v2)
+    $('btn-editor-verify')?.addEventListener('click', verifyCurrentDocument);
+    $('btn-editor-source')?.addEventListener('click', () => openVerifyDrawer('source'));
+    $('btn-close-verify-drawer')?.addEventListener('click', closeVerifyDrawer);
+    $('verify-drawer-backdrop')?.addEventListener('click', closeVerifyDrawer);
+    document.querySelectorAll('[data-vdrawer-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchVerifyDrawerTab(btn.dataset.vdrawerTab));
+    });
+    $('btn-run-verify-inside')?.addEventListener('click', verifyCurrentDocument);
+    $('btn-rerun-verify')?.addEventListener('click', verifyCurrentDocument);
+    $('btn-auto-refine')?.addEventListener('click', autoRefineDocument);
+    $('btn-copy-source-text')?.addEventListener('click', async () => {
+      const txt = $('source-drawer-content').textContent || '';
+      try {
+        await navigator.clipboard.writeText(txt);
+        showIsland('คัดลอกข้อความต้นฉบับแล้ว', 'success', 2000);
+      } catch (_) {
+        showIsland('ไม่สามารถคัดลอกได้', 'error');
+      }
+    });
+
+    // Save & Versions
+    $('btn-editor-save')?.addEventListener('click', () => saveCurrentDocument(true, false));
+    $('btn-editor-versions')?.addEventListener('click', loadVersions);
+    $('btn-close-versions')?.addEventListener('click', closeVersionsDrawer);
+    $('versions-drawer-backdrop')?.addEventListener('click', closeVersionsDrawer);
+    $('versions-list')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-restore-version]');
+      if (btn) restoreVersion(btn.dataset.restoreVersion);
+    });
+
+    // Share
+    $('btn-editor-share')?.addEventListener('click', openShareModal);
+    $('share-toggle-checkbox')?.addEventListener('change', (e) => toggleShare(e.target.checked));
+    $('btn-copy-share-url')?.addEventListener('click', async () => {
+      const val = $('share-url-input').value;
+      try {
+        await navigator.clipboard.writeText(val);
+        showIsland('คัดลอกลิงก์แชร์แล้ว', 'success', 2000);
+      } catch (_) {
+        $('share-url-input').select();
+        document.execCommand('copy');
+        showIsland('คัดลอกลิงก์แชร์แล้ว', 'success', 2000);
+      }
+    });
+
+    // Export dropdown
+    $('btn-export-menu')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      $('export-dropdown').classList.toggle('hidden');
+    });
+    document.addEventListener('click', () => $('export-dropdown')?.classList.add('hidden'));
+    $('btn-export-pdf')?.addEventListener('click', () => exportDocument('pdf'));
+    $('btn-export-docx')?.addEventListener('click', () => exportDocument('docx'));
+    $('btn-export-md')?.addEventListener('click', () => exportDocument('md'));
+    $('btn-save-as-template')?.addEventListener('click', () => {
+      $('export-dropdown').classList.add('hidden');
+      $('template-modal-title').textContent = 'บันทึกเอกสารนี้เป็นเทมเพลต';
+      $('tpl-name').value = ($('editor-doc-title').value || '').trim();
+      $('tpl-category').value = 'กำหนดเอง';
+      $('tpl-description').value = 'สร้างจากเอกสารใน A4 Editor';
+      $('tpl-html').value = $('a4-editor').innerHTML;
+      openModal('template-modal');
+    });
+
+    // Docs search & folders
+    let searchTimer = null;
+    $('docs-search-input')?.addEventListener('input', (e) => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        state.docsSearch = e.target.value.trim();
+        loadDocuments();
+      }, 280);
+    });
+
+    $('folder-pills-bar')?.addEventListener('click', (e) => {
+      const delBtn = e.target.closest('[data-delete-folder]');
+      if (delBtn) { e.stopPropagation(); deleteFolder(delBtn.dataset.deleteFolder); return; }
+      const pill = e.target.closest('[data-folder-id]');
+      if (pill) {
+        state.activeFolderId = pill.dataset.folderId;
+        renderFolderControls();
+        loadDocuments();
+      }
+    });
+
+    $('btn-new-folder')?.addEventListener('click', () => {
+      $('new-folder-form').reset();
+      openModal('folder-modal');
+    });
+
+    $('new-folder-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = $('new-folder-name').value.trim();
+      if (!name) return;
+      try {
+        await api('/api/folders', { method: 'POST', body: { name } });
+        closeModal('folder-modal');
+        showIsland(`สร้างโฟลเดอร์ "${name}" แล้ว`, 'success');
+        loadFolders();
+      } catch (err) {
+        showIsland(`สร้างโฟลเดอร์ไม่สำเร็จ: ${err.message}`, 'error');
+      }
+    });
+
+    // Upload Sample Document as Template (v2)
+    $('btn-open-upload-template')?.addEventListener('click', () => {
+      $('upload-template-form').reset();
+      $('utpl-category').value = 'เอกสารองค์กร';
+      openModal('upload-template-modal');
+    });
+
+    $('utpl-file')?.addEventListener('change', (e) => {
+      const f = e.target.files?.[0];
+      if (f && !$('utpl-name').value.trim()) {
+        $('utpl-name').value = f.name.replace(/\.[^.]+$/, '');
+      }
+    });
+
+    $('upload-template-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const file = $('utpl-file').files?.[0];
+      if (!file) {
+        showIsland('กรุณาเลือกไฟล์เอกสารตัวอย่าง', 'error');
+        return;
+      }
+      const btn = $('btn-utpl-submit');
+      btn.disabled = true;
+      showIsland('กำลังวิเคราะห์โครงสร้างเอกสารและสร้างเทมเพลต...', 'loading');
+
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('name', $('utpl-name').value.trim());
+        fd.append('category', $('utpl-category').value.trim() || 'เอกสารองค์กร');
+        fd.append('description', $('utpl-description').value.trim());
+        await api('/api/templates/from-file', { method: 'POST', body: fd });
+        closeModal('upload-template-modal');
+        showIsland('อัปโหลดและสร้างเทมเพลตจากเอกสารตัวอย่างแล้ว', 'success', 3200);
+        loadTemplates();
+      } catch (err) {
+        showIsland(`สร้างเทมเพลตไม่สำเร็จ: ${err.message}`, 'error', 4200);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Delegated clicks
+    document.addEventListener('click', (e) => {
+      const openBtn = e.target.closest('[data-open-doc]');
+      if (openBtn) { openDocumentById(openBtn.dataset.openDoc); return; }
+      const delBtn = e.target.closest('[data-delete-doc]');
+      if (delBtn) { deleteDocument(delBtn.dataset.deleteDoc); return; }
+      const useTpl = e.target.closest('[data-use-template]');
+      if (useTpl) { useTemplate(useTpl.dataset.useTemplate); return; }
+      const delTpl = e.target.closest('[data-delete-template]');
+      if (delTpl) { deleteTemplate(delTpl.dataset.deleteTemplate); return; }
+      const closeM = e.target.closest('[data-close-modal]');
+      if (closeM) closeModal(closeM.dataset.closeModal);
+    });
+
+    // Templates category & manual create
+    $('template-category-pills')?.addEventListener('click', (e) => {
+      const pill = e.target.closest('[data-category]');
+      if (!pill) return;
+      state.activeTemplateCat = pill.dataset.category;
+      renderTemplateCategories();
+      renderTemplatesGrid();
+    });
+
+    $('btn-open-new-template')?.addEventListener('click', () => {
+      $('template-modal-title').textContent = 'สร้างเทมเพลตใหม่';
+      $('template-form').reset();
+      $('tpl-category').value = 'ทั่วไป';
+      openModal('template-modal');
+    });
+
+    $('template-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('/api/templates', {
+          method: 'POST',
+          body: {
+            name: $('tpl-name').value.trim(),
+            category: $('tpl-category').value.trim() || 'ทั่วไป',
+            description: $('tpl-description').value.trim(),
+            content_html: $('tpl-html').value,
+          },
+        });
+        closeModal('template-modal');
+        showIsland('บันทึกเทมเพลตเรียบร้อยแล้ว', 'success');
+        loadTemplates();
+      } catch (err) {
+        showIsland(`บันทึกเทมเพลตไม่สำเร็จ: ${err.message}`, 'error');
+      }
+    });
+
+    // Admin
+    $('btn-refresh-health')?.addEventListener('click', () => {
+      showIsland('กำลังตรวจสอบสถานะระบบ 3 จุด...', 'loading');
+      loadHealth().then(() => showIsland('อัปเดตสถานะระบบแล้ว', 'success', 1800));
+    });
+
+    document.querySelectorAll('[data-admin-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.adminTab;
+        document.querySelectorAll('[data-admin-tab]').forEach((b) => b.classList.toggle('active', b === btn));
+        ['overview', 'users', 'settings'].forEach((t) => {
+          const pane = $(`admin-tab-${t}`);
+          if (pane) {
+            pane.classList.toggle('hidden', t !== tab);
+            pane.classList.toggle('active', t === tab);
+          }
+        });
+        if (tab === 'overview') loadAdminOverview();
+        if (tab === 'users') loadAdminUsers();
+        if (tab === 'settings') loadAdminSettings();
+      });
+    });
+
+    $('btn-reload-admin-overview')?.addEventListener('click', loadAdminOverview);
+    $('btn-reload-admin-users')?.addEventListener('click', loadAdminUsers);
+
+    $('admin-users-tbody')?.addEventListener('click', async (e) => {
+      const roleBtn = e.target.closest('[data-toggle-role]');
+      if (roleBtn) {
+        const uid = roleBtn.dataset.toggleRole;
+        const role = roleBtn.dataset.nextRole;
+        try {
+          await api(`/api/admin/users/${uid}`, { method: 'PATCH', body: { role } });
+          showIsland(`อัปเดตสิทธิ์ผู้ใช้ #${uid} เป็น ${role} แล้ว`, 'success');
+          loadAdminUsers();
+        } catch (err) {
+          showIsland(`อัปเดตไม่สำเร็จ: ${err.message}`, 'error');
+        }
+        return;
+      }
+      const actBtn = e.target.closest('[data-toggle-active]');
+      if (actBtn) {
+        const uid = actBtn.dataset.toggleActive;
+        const isActive = actBtn.dataset.nextActive === '1';
+        try {
+          await api(`/api/admin/users/${uid}`, { method: 'PATCH', body: { is_active: isActive } });
+          showIsland(isActive ? 'เปิดใช้งานผู้ใช้แล้ว' : 'ระงับผู้ใช้แล้ว', 'success');
+          loadAdminUsers();
+        } catch (err) {
+          showIsland(`อัปเดตไม่สำเร็จ: ${err.message}`, 'error');
+        }
+      }
+    });
+
+    $('admin-settings-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const body = {
+        ai_base_url: $('set-ai-base-url').value.trim(),
+        ai_model: $('set-ai-model').value.trim(),
+        prompt_executive: $('set-system-prompt').value.trim() || undefined,
+      };
+      const apiKey = $('set-ai-api-key').value.trim();
+      if (apiKey) body.ai_api_key = apiKey;
+
+      showIsland('กำลังบันทึกการตั้งค่า AI...', 'loading');
+      try {
+        await api('/api/admin/settings', { method: 'PATCH', body });
+        showIsland('บันทึกการตั้งค่า AI เรียบร้อยแล้ว', 'success');
+        loadAdminSettings();
+        loadHealth();
+      } catch (err) {
+        showIsland(`บันทึกไม่สำเร็จ: ${err.message}`, 'error');
+      }
+    });
+
+    // Keyboard shortcuts
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (state.currentPage === 'editor' && state.user) {
+          e.preventDefault();
+          saveCurrentDocument(true, false);
+        }
+      } else if (e.key === 'Escape') {
+        if (state.focusMode) setFocusMode(false);
+        closeVersionsDrawer();
+        closeVerifyDrawer();
+        document.querySelectorAll('.modal-overlay').forEach((m) => m.classList.add('hidden'));
+      }
+    });
+  }
+
+  function init() {
+    applyTheme(state.theme);
+    applySidebarState();
+    bindEvents();
+    checkAuth();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

@@ -1,0 +1,1560 @@
+import html as html_lib
+import io
+import json
+import re
+import time
+from html.parser import HTMLParser
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+import httpx
+from docx import Document as DocxDocument
+from docx.enum.section import WD_ORIENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls
+from docx.oxml.table import CT_Tbl
+from docx.oxml.text.paragraph import CT_P
+from docx.shared import Mm, Pt, RGBColor
+from docx.table import Table as DocxTable
+from docx.text.paragraph import Paragraph as DocxParagraph
+from pypdf import PdfReader
+
+from app.config import AI_API_KEY, AI_BASE_URL, AI_MODEL
+from app.database import (
+    POONPHOL_LETTERHEAD_HTML,
+    PRIMARY_CORPORATE_MEMO_NAME,
+    SECONDARY_CORPORATE_REPORT_NAME,
+    get_all_settings,
+    now_thai_date_str,
+)
+
+HUMAN_WRITING_RULES = (
+    "กฎการเขียนภาษาไทยและภาษาอังกฤษแบบมืออาชีพ (ต้องปฏิบัติตามอย่างเคร่งครัด):\n"
+    "1. เขียนให้เป็นธรรมชาติเหมือนมนุษย์ผู้เชี่ยวชาญเรียบเรียงเอง อ่านลื่นไหล ตรงประเด็น ไม่เยิ่นเย้อ\n"
+    "2. ห้ามใช้คำเปิดหรือคำสรุปแบบ AI สำเร็จรูป เช่น 'ในยุคปัจจุบัน', 'โดยสรุปแล้วสามารถกล่าวได้ว่า', "
+    "'กล่าวโดยสรุป', 'จากข้อมูลข้างต้นสามารถสรุปได้ว่า', 'ทั้งนี้ทั้งนั้น', 'นับว่าเป็นสิ่งสำคัญอย่างยิ่ง'\n"
+    "3. ห้ามใส่อีโมจิ (Emoji) พร่ำเพรื่อในเนื้อหาเอกสาร ใช้หัวข้อและโครงสร้างที่สะอาดตาแทน\n"
+    "4. รักษาข้อเท็จจริง ตัวเลข วันที่ จำนวนเงิน เปอร์เซ็นต์ ชื่อบุคคล ชื่อหน่วยงาน และมติที่ประชุมให้ตรงตามต้นฉบับทุกประการ ห้ามแต่งเติมข้อมูลที่ไม่มีในต้นฉบับ"
+)
+
+DETAIL_LEVEL_GUIDES: dict[str, str] = {
+    "concise": (
+        "ระดับความละเอียด: กระชับ (Concise) — คัดเฉพาะใจความหลักและข้อสรุปที่ต้องรู้ทันที "
+        "ตัดรายละเอียดปลีกย่อยออก แต่ยังคงตัวเลขและมติสำคัญครบถ้วน"
+    ),
+    "standard": (
+        "ระดับความละเอียด: มาตรฐาน (Standard) — สรุปครบทุกหัวข้อหลักพร้อมบริบทและเหตุผลสนับสนุนอย่างสมดุล"
+    ),
+    "deep": (
+        "ระดับความละเอียด: ละเอียดครบทุกประเด็น (Deep) — ครอบคลุมทุกประเด็นสำคัญ เหตุผลประกอบ "
+        "รายละเอียดเชิงตัวเลข เงื่อนไข ข้อตกลง ข้อกังวล และขั้นตอนถัดไปอย่างครบถ้วนสมบูรณ์ ไม่ตกหล่นรายละเอียดสำคัญ"
+    ),
+}
+
+TONE_GUIDES: dict[str, str] = {
+    "human_natural": (
+        "โทนภาษา: ธรรมชาติเหมือนคนเขียน (Human Natural) — สุภาพ อ่านง่าย ชัดเจน ใช้ประโยคกระชับแบบคนทำงานมืออาชีพ"
+    ),
+    "corporate_memo": (
+        "โทนภาษา: บันทึกข้อความองค์กรมาตรฐานกลุ่มบริษัทพูลผล (Poonphol Corporate Memo) — "
+        "ใช้สำนวนภาษาหนังสือราชการ/องค์กรที่สุภาพ กระชับ คมชัด และเป็นธรรมชาติ เช่น "
+        "'ตามที่บริษัทฯ ...', 'สืบเนื่องจากการประชุม...', 'จึงเรียนมาเพื่อพิจารณา', "
+        "'ทั้งนี้ ให้มีผลตั้งแต่วันที่ ... เป็นต้นไป' (เมื่อเหมาะสม)"
+    ),
+    "executive": (
+        "โทนภาษา: ทางการระดับผู้บริหาร (Executive) — มุ่งเน้นภาพรวมเชิงกลยุทธ์ ผลกระทบ ตัวชี้วัด และการตัดสินใจ"
+    ),
+    "team": (
+        "โทนภาษา: สื่อสารภายในทีม (Team) — ชัดเจน ตรงไปตรงมา เน้นความเข้าใจร่วมกันและสิ่งที่ต้องลงมือทำ"
+    ),
+    "academic": (
+        "โทนภาษา: วิชาการ (Academic) — ใช้ภาษาที่เป็นแบบแผน มีโครงสร้างเหตุและผล อ้างอิงข้อเท็จจริงอย่างรัดกุม"
+    ),
+}
+
+POONPHOL_CORPORATE_WRITING_RULES = (
+    "มาตรฐานการเขียนบันทึกข้อความองค์กร (Poonphol Group / กุ๊ก):\n"
+    "1. ใช้ภาษาองค์กรไทยที่สุภาพ คมชัด เป็นธรรมชาติเหมือนผู้บริหารและทีมงานเขียนจริง เช่น "
+    "'ตามที่บริษัทฯ ...', 'สืบเนื่องจากการประชุม...', 'จึงเรียนมาเพื่อพิจารณา', 'ทั้งนี้ ให้มีผลตั้งแต่วันที่ ... เป็นต้นไป' (เมื่อมีผลบังคับใช้)\n"
+    "2. จัดโครงสร้างเป็นหัวข้อลำดับเลขชัดเจน (1., 2., 3., 3.1, 3.2) ใช้ย่อหน้า <p class=\"corp-indent\"> สำหรับเกริ่นนำ "
+    "และใช้รายการย่อยที่มีคำนำหน้าตัวหนา เช่น <strong>ข้อจำกัด:</strong>, <strong>ข้อดี:</strong>, <strong>ข้อเสีย:</strong>, <strong>แนวทางดำเนินการ:</strong>\n"
+    "3. ใช้ตาราง <table class=\"corp-table\"> สำหรับข้อมูลตัวเลข การเปรียบเทียบ หรือรายการงาน (Action Items)\n"
+    "4. ต้องคงโครงสร้าง HTML ของเทมเพลตไว้ครบถ้วน ได้แก่ <div class=\"corp-letterhead\"> (รวม SVG โลโก้และ #NET ZERO TO SUSTAINABILITY), "
+    "<div class=\"corp-doc-title\">, <div class=\"corp-date\"> (ใช้วันที่ไทย พ.ศ. ที่ระบุ), <table class=\"corp-meta-table\">, "
+    "<div class=\"corp-subject-banner\">, และ <div class=\"corp-sign-block\"> (หรือ <div class=\"corp-sign-dual\">)\n"
+    "5. ห้ามใช้คำฟุ่มเฟือยแบบ AI ห้ามใส่อีโมจิ และห้ามครอบผลลัพธ์ด้วย markdown code fence (```)"
+)
+
+
+def is_poonphol_template(template_name: Optional[str], template_html: Optional[str]) -> bool:
+    name = (template_name or "").lower()
+    html_s = (template_html or "").lower()
+    return (
+        "poonphol" in name
+        or "กุ๊ก" in name
+        or "corp-letterhead" in html_s
+        or "net zero to sustainability" in html_s
+    )
+
+
+def ensure_poonphol_structure(
+    html_str: str,
+    title: str,
+    author: str = "",
+    date_th: Optional[str] = None,
+    is_dual_sign: bool = False,
+) -> str:
+    """Guarantee Poonphol corporate letterhead, Thai BE date, subject banner, and signature block."""
+    out = (html_str or "").strip()
+    dt_th = date_th or now_thai_date_str()
+    author_clean = html_lib.escape((author or "ผู้จัดทำเอกสาร").strip())
+    title_clean = html_lib.escape((title or "บันทึกข้อความ").strip())
+
+    # Replace any leftover template placeholders
+    out = out.replace("{{date_th}}", dt_th)
+    out = out.replace("{{date}}", dt_th)
+    out = out.replace("{{author}}", author_clean)
+    out = out.replace("{{title}}", title_clean)
+
+    # Prepend letterhead if LLM stripped it
+    if "corp-letterhead" not in out:
+        prefix_parts = [POONPHOL_LETTERHEAD_HTML]
+        if "corp-doc-title" not in out:
+            doc_heading = "รายงานสรุปการประชุมและผลการดำเนินงาน" if is_dual_sign else "บันทึก"
+            prefix_parts.append(f'<div class="corp-doc-title">{doc_heading}</div>')
+        if "corp-date" not in out:
+            prefix_parts.append(f'<div class="corp-date">วันที่ {dt_th}</div>')
+        if "corp-subject-banner" not in out:
+            prefix_parts.append(f'<div class="corp-subject-banner">เรื่อง {title_clean}</div>')
+        out = "\n".join(prefix_parts) + "\n" + out
+
+    # Ensure signature block exists
+    if "corp-sign-block" not in out and "corp-sign-dual" not in out:
+        if is_dual_sign:
+            out += (
+                '\n<div class="corp-sign-dual">'
+                f'<div><p>ผู้จัดทำรายงาน</p><p style="margin-top:26px;">......................................................</p>'
+                f'<p>({author_clean})</p><p>ตำแหน่ง / แผนก</p></div>'
+                '<div><p>ผู้ตรวจสอบ / ผู้อนุมัติ</p><p style="margin-top:26px;">......................................................</p>'
+                '<p>(......................................................)</p><p>ผู้อำนวยการฝ่าย / ผู้บริหาร</p></div>'
+                '</div>'
+            )
+        else:
+            out += (
+                '\n<div class="corp-sign-block">'
+                '<p>จึงเรียนมาเพื่อพิจารณา</p>'
+                '<p style="margin-top:26px;">......................................................</p>'
+                f'<p>({author_clean})</p>'
+                '<p>ตำแหน่ง / แผนก</p>'
+                '</div>'
+            )
+
+    return out
+
+DEFAULT_SUMMARY_PROMPTS: dict[str, str] = {
+    "executive": (
+        "คุณคือบรรณาธิการและผู้เชี่ยวชาญด้านการสรุปเอกสารระดับผู้บริหาร "
+        "จงสรุปเนื้อหาต่อไปนี้เป็นภาษาเดียวกับต้นฉบับ จัดโครงสร้างเป็น Markdown ที่ชัดเจน ได้แก่:\n"
+        "# หัวข้อสรุปที่กระชับและสื่อความหมาย\n"
+        "## ภาพรวมผู้บริหาร (Executive Overview)\n"
+        "## ประเด็นสำคัญและรายละเอียดหลัก\n"
+        "## ข้อเสนอแนะและแนวทางดำเนินการถัดไป"
+    ),
+    "bullets": (
+        "คุณคือผู้ช่วยเรียบเรียงและสรุปเอกสารมืออาชีพ จงสรุปเนื้อหาต่อไปนี้เป็นประเด็นสำคัญ (Key Bullet Points) "
+        "ในภาษาเดียวกับต้นฉบับ โดยจัดรูปแบบเป็น Markdown:\n"
+        "# หัวข้อสรุป\n"
+        "## สรุปใจความสำคัญ\n"
+        "- ใช้ bullet points แยกหมวดหมู่ชัดเจน และใช้ **ตัวหนา** เน้นคำสำคัญหรือตัวเลขหลัก\n"
+        "## รายละเอียดประกอบที่ควรทราบ"
+    ),
+    "meeting": (
+        "คุณคือเลขานุการมืออาชีพ จงสรุปรายงานการประชุมจากเนื้อหาต่อไปนี้ในภาษาเดียวกับต้นฉบับเป็น Markdown:\n"
+        "# รายงานการประชุม\n"
+        "## 1. สาระสำคัญและประเด็นที่หารือ\n"
+        "## 2. มติที่ประชุมและข้อสรุป\n"
+        "## 3. รายการงานที่ต้องดำเนินการ (Action Items)\n"
+        "สร้างตาราง Markdown ที่มีคอลัมน์ | งานที่ต้องทำ | ผู้รับผิดชอบ | กำหนดส่ง | "
+        "(หากต้นฉบับไม่ระบุผู้รับผิดชอบหรือกำหนดส่ง ให้ใส่ 'รอระบุ')"
+    ),
+    "custom": (
+        "คุณคือผู้ช่วยสรุปและเรียบเรียงเอกสารมืออาชีพ จงทำตามคำสั่งของผู้ใช้อย่างเคร่งครัด "
+        "และจัดรูปแบบผลลัพธ์ด้วย Markdown ที่สะอาด อ่านง่าย พร้อมนำไปใช้งานในเอกสาร A4"
+    ),
+}
+
+ASSIST_PROMPTS: dict[str, str] = {
+    "formal": (
+        "ปรับปรุงข้อความต่อไปนี้ให้เป็นภาษาทางการ สุภาพ เป็นมืออาชีพ และสละสลวยมากขึ้น "
+        "โดยคงใจความเดิมครบถ้วน ห้ามใช้คำฟุ่มเฟือยแบบ AI ตอบเฉพาะข้อความที่ปรับปรุงแล้ว:"
+    ),
+    "expand": (
+        "ขยายความข้อความต่อไปนี้ให้มีรายละเอียด ชัดเจน ครบถ้วน และมีโครงสร้างที่ดีขึ้น "
+        "โดยคงแนวคิดหลักของต้นฉบับ ตอบเฉพาะเนื้อหาที่ขยายความแล้ว:"
+    ),
+    "shorten": (
+        "สรุปและย่อข้อความต่อไปนี้ให้กระชับ ชัดเจน ได้ใจความสำคัญครบถ้วนที่สุด "
+        "ตอบเฉพาะเนื้อหาที่ย่อแล้ว:"
+    ),
+    "translate_en": (
+        "Translate the following text into natural, professional English while preserving "
+        "its formatting and meaning. Output only the translated text:"
+    ),
+    "translate_th": (
+        "แปลข้อความต่อไปนี้เป็นภาษาไทยที่เป็นธรรมชาติ สละสลวย และเป็นมืออาชีพ "
+        "โดยคงโครงสร้างและความหมายเดิมไว้ครบถ้วน ตอบเฉพาะข้อความที่แปลแล้ว:"
+    ),
+    "action_items": (
+        "สกัดรายการงานที่ต้องดำเนินการ (Action Items) จากข้อความต่อไปนี้ "
+        "จัดเป็นตาราง Markdown (| รายการงาน | ผู้รับผิดชอบ | กำหนดส่ง |) หรือรายการ bullet ที่ชัดเจน:"
+    ),
+    "custom": (
+        "ปฏิบัติตามคำสั่งของผู้ใช้กับข้อความต่อไปนี้อย่างแม่นยำ และตอบเฉพาะผลลัพธ์ที่พร้อมใช้งาน:"
+    ),
+}
+
+
+def get_effective_ai_config() -> dict[str, str]:
+    settings: dict[str, str] = {}
+    try:
+        settings = get_all_settings()
+    except Exception:
+        settings = {}
+
+    base_url = (settings.get("ai_base_url") or AI_BASE_URL or "https://ai.nutthawut.dev/v1").strip().rstrip("/")
+    api_key = (settings.get("ai_api_key") or AI_API_KEY or "").strip()
+    model = (settings.get("ai_model") or AI_MODEL or "qwen2.5:7b").strip()
+    return {
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+        "prompt_executive": settings.get("prompt_executive") or DEFAULT_SUMMARY_PROMPTS["executive"],
+        "prompt_bullets": settings.get("prompt_bullets") or DEFAULT_SUMMARY_PROMPTS["bullets"],
+        "prompt_meeting": settings.get("prompt_meeting") or DEFAULT_SUMMARY_PROMPTS["meeting"],
+        "prompt_custom": settings.get("prompt_custom") or DEFAULT_SUMMARY_PROMPTS["custom"],
+    }
+
+
+def _auth_headers(api_key: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+async def fetch_available_models(base_url: str, api_key: str, timeout: float = 10.0) -> list[str]:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        resp = await client.get(f"{base_url}/models", headers=_auth_headers(api_key))
+        resp.raise_for_status()
+        data = resp.json()
+    items = data.get("data") if isinstance(data, dict) else []
+    models: list[str] = []
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and item.get("id"):
+                models.append(str(item["id"]))
+            elif isinstance(item, str):
+                models.append(item)
+    return models
+
+
+async def check_ai_gateway_health() -> dict[str, Any]:
+    cfg = get_effective_ai_config()
+    base_url = cfg["base_url"]
+    api_key = cfg["api_key"]
+    t0 = time.perf_counter()
+    try:
+        models = await fetch_available_models(base_url, api_key, timeout=8.0)
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return {
+            "ok": True,
+            "status": "ok",
+            "base_url": base_url,
+            "default_model": cfg["model"],
+            "models_count": len(models),
+            "models": models[:20],
+            "latency_ms": latency_ms,
+        }
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return {
+            "ok": False,
+            "status": "error",
+            "base_url": base_url,
+            "default_model": cfg["model"],
+            "models_count": 0,
+            "models": [],
+            "latency_ms": latency_ms,
+            "error": str(exc),
+        }
+
+
+async def call_ai_chat(
+    messages: list[dict[str, str]],
+    model: Optional[str] = None,
+    temperature: float = 0.3,
+    max_tokens: int = 2560,
+) -> dict[str, Any]:
+    cfg = get_effective_ai_config()
+    base_url = cfg["base_url"]
+    api_key = cfg["api_key"]
+    target_model = (model or cfg["model"] or "qwen2.5:7b").strip()
+    headers = _auth_headers(api_key)
+
+    async def _post_chat(model_name: str) -> tuple[str, float]:
+        t0 = time.perf_counter()
+        payload = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        async with httpx.AsyncClient(timeout=150.0, follow_redirects=True) as client:
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        choices = body.get("choices") or []
+        if not choices:
+            raise RuntimeError("AI Gateway returned empty choices")
+        msg = choices[0].get("message") or {}
+        content = (msg.get("content") or "").strip()
+        if not content:
+            raise RuntimeError("AI Gateway returned empty content")
+        return content, latency_ms
+
+    last_err: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            content, latency_ms = await _post_chat(target_model)
+            return {
+                "content": content,
+                "model_used": target_model,
+                "latency_ms": latency_ms,
+            }
+        except Exception as exc:
+            last_err = exc
+            if attempt == 0:
+                continue
+
+    try:
+        available = await fetch_available_models(base_url, api_key, timeout=10.0)
+        fallback_candidates = [m for m in available if m != target_model]
+        if fallback_candidates:
+            fb_model = fallback_candidates[0]
+            content, latency_ms = await _post_chat(fb_model)
+            return {
+                "content": content,
+                "model_used": fb_model,
+                "latency_ms": latency_ms,
+            }
+    except Exception as fb_exc:
+        last_err = fb_exc
+
+    raise RuntimeError(f"AI Gateway request failed: {last_err}")
+
+
+def build_summary_system_prompt(
+    mode: str,
+    detail_level: str = "deep",
+    tone: str = "human_natural",
+    custom_prompt: str = "",
+    template_html: Optional[str] = None,
+    template_name: Optional[str] = None,
+    cfg: Optional[dict[str, str]] = None,
+    date_th: Optional[str] = None,
+    author: Optional[str] = None,
+) -> str:
+    cfg = cfg or get_effective_ai_config()
+    dt_th = date_th or now_thai_date_str()
+    author_name = (author or "ผู้จัดทำเอกสาร").strip()
+    is_corp = tone == "corporate_memo" or is_poonphol_template(template_name, template_html)
+
+    base_prompt = cfg.get(f"prompt_{mode}") or cfg["prompt_executive"]
+    detail_guide = DETAIL_LEVEL_GUIDES.get(detail_level, DETAIL_LEVEL_GUIDES["deep"])
+    effective_tone = "corporate_memo" if (is_corp and tone == "human_natural") else tone
+    tone_guide = TONE_GUIDES.get(effective_tone, TONE_GUIDES["human_natural"])
+
+    sections = [
+        base_prompt,
+        f"บริบทวันที่ปัจจุบัน: {dt_th} | ผู้จัดทำเอกสาร: {author_name}",
+        detail_guide,
+        tone_guide,
+        HUMAN_WRITING_RULES,
+    ]
+
+    if is_corp:
+        sections.append(POONPHOL_CORPORATE_WRITING_RULES)
+
+    if template_html:
+        tpl_label = template_name or "เทมเพลตที่ผู้ใช้เลือก"
+        tpl_prepared = (
+            template_html.replace("{{date_th}}", dt_th)
+            .replace("{{date}}", dt_th)
+            .replace("{{author}}", author_name)
+        )[:9000]
+        sections.append(
+            f"ข้อกำหนดด้านโครงสร้างเทมเพลต (สำคัญมาก — ต้องยึดตามเทมเพลต '{tpl_label}'):\n"
+            "จงเติมเนื้อหาที่สรุปได้ลงในโครงสร้าง หัวข้อ ลำดับส่วน และคอลัมน์ตารางของเทมเพลต HTML ด้านล่างนี้ให้ครบถ้วน "
+            "แทนที่ข้อความตัวอย่างและตัวแปร {{title}} ด้วยข้อมูลจริงจากต้นฉบับ (หากหัวข้อใดไม่มีข้อมูลในต้นฉบับให้ระบุ 'ไม่ระบุในต้นฉบับ') "
+            "และส่งคืนเป็น HTML ที่สะอาด (โดยคง class ของเทมเพลตไว้ครบถ้วน และไม่ต้องใส่แท็ก <html> หรือ <body>):\n\n"
+            f"{tpl_prepared}"
+        )
+
+    if custom_prompt:
+        sections.append(f"คำสั่งเพิ่มเติมจากผู้ใช้: {custom_prompt}")
+
+    return "\n\n".join(sections)
+
+
+def _chunk_text(text: str, chunk_size: int = 7500, overlap: int = 300, max_chunks: int = 6) -> list[str]:
+    if len(text) <= chunk_size:
+        return [text]
+    chunks: list[str] = []
+    start = 0
+    n = len(text)
+    while start < n and len(chunks) < max_chunks:
+        end = min(n, start + chunk_size)
+        if end < n:
+            split_pos = text.rfind("\n\n", start + int(chunk_size * 0.5), end)
+            if split_pos == -1:
+                split_pos = text.rfind("\n", start + int(chunk_size * 0.5), end)
+            if split_pos != -1:
+                end = split_pos
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= n:
+            break
+        start = max(end - overlap, start + 1)
+    return chunks
+
+
+async def smart_summarize_text(
+    text: str,
+    system_prompt: str,
+    model: Optional[str] = None,
+) -> dict[str, Any]:
+    """Summarize text directly, or use hierarchical chunk extraction when text > 9,000 chars."""
+    if len(text) <= 9000:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"เนื้อหาต้นฉบับ:\n\n{text}"},
+        ]
+        return await call_ai_chat(messages, model=model, temperature=0.25, max_tokens=3072)
+
+    chunks = _chunk_text(text, chunk_size=7500, overlap=300, max_chunks=6)
+    extracted_notes: list[str] = []
+    total_latency = 0.0
+    model_used = model or ""
+
+    chunk_sys = (
+        "คุณคือผู้ช่วยสกัดข้อเท็จจริงจากเอกสารยาว จงสกัดประเด็นสำคัญ ข้อเท็จจริง ตัวเลข วันที่ "
+        "ชื่อบุคคล มติที่ประชุม และงานที่ต้องทำจากข้อความส่วนนี้เป็น bullet points ที่ครบถ้วนและตรงตามต้นฉบับ "
+        "ห้ามตัดรายละเอียดสำคัญและห้ามแต่งข้อมูลเพิ่ม"
+    )
+    for idx, ch in enumerate(chunks, start=1):
+        res = await call_ai_chat(
+            [
+                {"role": "system", "content": chunk_sys},
+                {"role": "user", "content": f"ส่วนที่ {idx}/{len(chunks)}:\n\n{ch}"},
+            ],
+            model=model,
+            temperature=0.2,
+            max_tokens=1536,
+        )
+        extracted_notes.append(f"### ส่วนที่ {idx}\n{res['content']}")
+        total_latency += float(res["latency_ms"])
+        model_used = res["model_used"]
+
+    combined = "\n\n".join(extracted_notes)
+    final_res = await call_ai_chat(
+        [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": (
+                    "ข้อมูลที่สกัดจากเอกสารต้นฉบับทุกส่วน (จงเรียบเรียงเป็นเอกสารฉบับเดียวที่สมบูรณ์ "
+                    "ไม่ซ้ำซ้อน และครบทุกข้อเท็จจริง):\n\n" + combined
+                ),
+            },
+        ],
+        model=model_used or model,
+        temperature=0.25,
+        max_tokens=3072,
+    )
+    total_latency += float(final_res["latency_ms"])
+    return {
+        "content": final_res["content"],
+        "model_used": final_res["model_used"],
+        "latency_ms": round(total_latency, 2),
+    }
+
+
+def _parse_json_object(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    fence = re.search(r"```(?:json)?\s*\n?([\s\S]*?)\n?```", text, re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def _clamp_score(val: Any, default: int = 80) -> int:
+    try:
+        num = int(round(float(val)))
+        return max(0, min(100, num))
+    except (TypeError, ValueError):
+        return default
+
+
+def _str_list(val: Any) -> list[str]:
+    if not isinstance(val, list):
+        return []
+    out: list[str] = []
+    for item in val:
+        s = str(item).strip()
+        if s:
+            out.append(s)
+    return out[:15]
+
+
+async def verify_summary_quality(
+    doc_title: str,
+    doc_text: str,
+    source_text: str = "",
+    model: Optional[str] = None,
+) -> dict[str, Any]:
+    has_source = bool((source_text or "").strip())
+    if has_source:
+        system_prompt = (
+            "คุณคือผู้ตรวจสอบคุณภาพและข้อเท็จจริงของเอกสาร (Fact-Checker & Editorial QA) "
+            "จงเปรียบเทียบ 'เอกสารสรุป' กับ 'เนื้อหาต้นฉบับ' อย่างละเอียดเพื่อตรวจ:\n"
+            "1. accuracy_score (0-100): ความถูกต้องของข้อเท็จจริง ตัวเลข วันที่ ชื่อบุคคล ไม่มีข้อมูลแต่งเติม (Hallucination)\n"
+            "2. completeness_score (0-100): ความครบถ้วนของประเด็นสำคัญจากต้นฉบับ\n"
+            "3. naturalness_score (0-100): ความเป็นธรรมชาติของภาษาเหมือนมนุษย์เขียน ไม่มีคำฟุ่มเฟือยแบบ AI\n"
+            "ตอบกลับเป็น JSON Object เพียงอย่างเดียวเท่านั้น ตามโครงสร้างนี้ (ภาษาไทยกระชับชัดเจน):\n"
+            "{\n"
+            '  "score": 88,\n'
+            '  "accuracy_score": 90,\n'
+            '  "completeness_score": 85,\n'
+            '  "naturalness_score": 89,\n'
+            '  "verified_points": ["ประเด็นที่ถูกต้องตรงตามต้นฉบับ..."],\n'
+            '  "missing_points": ["ประเด็นสำคัญในต้นฉบับที่ยังตกหล่น (หากไม่มีให้เป็น array ว่าง)"],\n'
+            '  "warnings": ["จุดที่คลาดเคลื่อนหรืออาจแต่งเติมจากต้นฉบับ (หากไม่มีให้เป็น array ว่าง)"],\n'
+            '  "suggestions": ["ข้อเสนอแนะเพื่อปรับปรุงเอกสารให้สมบูรณ์ยิ่งขึ้น"]\n'
+            "}"
+        )
+        user_content = (
+            f"หัวข้อเอกสาร: {doc_title}\n\n"
+            f"=== เนื้อหาต้นฉบับ ===\n{source_text[:14000]}\n\n"
+            f"=== เอกสารสรุปที่ต้องการตรวจสอบ ===\n{doc_text[:12000]}"
+        )
+    else:
+        system_prompt = (
+            "คุณคือบรรณาธิการตรวจสอบคุณภาพเอกสาร (Editorial QA) "
+            "เอกสารนี้ไม่มีต้นฉบับแนบมา จงประเมินความชัดเจน โครงสร้าง ความสมบูรณ์ และความเป็นธรรมชาติของภาษา "
+            "ตอบกลับเป็น JSON Object เพียงอย่างเดียวเท่านั้น ตามโครงสร้างนี้ (ภาษาไทยกระชับชัดเจน):\n"
+            "{\n"
+            '  "score": 85,\n'
+            '  "accuracy_score": 85,\n'
+            '  "completeness_score": 84,\n'
+            '  "naturalness_score": 86,\n'
+            '  "verified_points": ["จุดแข็งของเอกสารนี้..."],\n'
+            '  "missing_points": ["ส่วนที่ควรเพิ่มเติมให้สมบูรณ์..."],\n'
+            '  "warnings": ["จุดที่อาจกำกวมหรือควรตรวจสอบข้อเท็จจริงเพิ่ม..."],\n'
+            '  "suggestions": ["ข้อเสนอแนะเพื่อปรับปรุงภาษาและโครงสร้าง"]\n'
+            "}"
+        )
+        user_content = f"หัวข้อเอกสาร: {doc_title}\n\n=== เนื้อหาเอกสาร ===\n{doc_text[:14000]}"
+
+    ai_res = await call_ai_chat(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        model=model,
+        temperature=0.15,
+        max_tokens=1536,
+    )
+
+    parsed = _parse_json_object(ai_res["content"])
+    acc = _clamp_score(parsed.get("accuracy_score"), 85)
+    comp = _clamp_score(parsed.get("completeness_score"), 82)
+    nat = _clamp_score(parsed.get("naturalness_score"), 85)
+    overall = _clamp_score(parsed.get("score"), round((acc + comp + nat) / 3))
+
+    return {
+        "score": overall,
+        "accuracy_score": acc,
+        "completeness_score": comp,
+        "naturalness_score": nat,
+        "verified_points": _str_list(parsed.get("verified_points")),
+        "missing_points": _str_list(parsed.get("missing_points")),
+        "warnings": _str_list(parsed.get("warnings")),
+        "suggestions": _str_list(parsed.get("suggestions")),
+        "has_source": has_source,
+        "model_used": ai_res["model_used"],
+        "ai_latency_ms": ai_res["latency_ms"],
+    }
+
+
+async def refine_document_with_findings(
+    doc_title: str,
+    current_html: str,
+    source_text: str = "",
+    missing_points: Optional[list[str]] = None,
+    warnings: Optional[list[str]] = None,
+    suggestions: Optional[list[str]] = None,
+    template_html: Optional[str] = None,
+    tone: str = "human_natural",
+    detail_level: str = "deep",
+    model: Optional[str] = None,
+) -> dict[str, Any]:
+    tone_guide = TONE_GUIDES.get(tone, TONE_GUIDES["human_natural"])
+    detail_guide = DETAIL_LEVEL_GUIDES.get(detail_level, DETAIL_LEVEL_GUIDES["deep"])
+
+    sys_parts = [
+        "คุณคือบรรณาธิการอาวุโส จงปรับปรุงเอกสารฉบับปัจจุบันให้สมบูรณ์ ถูกต้อง และอ่านเป็นธรรมชาติมากที่สุด "
+        "โดยแก้ไขคำเตือน/จุดคลาดเคลื่อน เพิ่มประเด็นที่ตกหล่นจากต้นฉบับ และนำข้อเสนอแนะไปปรับใช้",
+        detail_guide,
+        tone_guide,
+        HUMAN_WRITING_RULES,
+        "ส่งคืนเอกสารฉบับปรับปรุงในรูปแบบ Markdown หรือ HTML ที่สะอาดพร้อมใช้งานบนหน้ากระดาษ A4 (ห้ามใส่คำอธิบายนอกเหนือจากตัวเอกสาร)",
+    ]
+    if template_html:
+        sys_parts.append(
+            "จัดโครงสร้างเอกสารให้ตรงตามเทมเพลต HTML นี้:\n" + template_html[:7000]
+        )
+
+    findings_lines: list[str] = []
+    if warnings:
+        findings_lines.append("จุดคลาดเคลื่อน/คำเตือนที่ต้องแก้ไข:\n" + "\n".join(f"- {w}" for w in warnings))
+    if missing_points:
+        findings_lines.append("ประเด็นสำคัญที่ตกหล่นและต้องเพิ่มเติม:\n" + "\n".join(f"- {m}" for m in missing_points))
+    if suggestions:
+        findings_lines.append("ข้อเสนอแนะเพิ่มเติม:\n" + "\n".join(f"- {s}" for s in suggestions))
+
+    user_parts = [f"หัวข้อเอกสาร: {doc_title}"]
+    if findings_lines:
+        user_parts.append("=== ผลการตรวจสอบที่ต้องนำไปปรับปรุง ===\n" + "\n\n".join(findings_lines))
+    if source_text:
+        user_parts.append(f"=== เนื้อหาต้นฉบับอ้างอิง ===\n{source_text[:14000]}")
+    user_parts.append(f"=== เอกสารฉบับปัจจุบัน ===\n{html_to_markdown(current_html)[:12000]}")
+
+    ai_res = await call_ai_chat(
+        [
+            {"role": "system", "content": "\n\n".join(sys_parts)},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ],
+        model=model,
+        temperature=0.25,
+        max_tokens=3072,
+    )
+    refined_html = markdown_to_clean_html(ai_res["content"])
+    return {
+        "content_html": refined_html,
+        "content_text": html_to_plain_text(refined_html),
+        "model_used": ai_res["model_used"],
+        "ai_latency_ms": ai_res["latency_ms"],
+    }
+
+
+def extract_text_from_upload(filename: str, data: bytes) -> str:
+    lower = (filename or "").lower()
+    if lower.endswith(".pdf"):
+        reader = PdfReader(io.BytesIO(data))
+        pages: list[str] = []
+        for page in reader.pages:
+            txt = (page.extract_text() or "").strip()
+            if txt:
+                pages.append(txt)
+        return "\n\n".join(pages).strip()
+
+    if lower.endswith(".docx"):
+        doc = DocxDocument(io.BytesIO(data))
+        parts: list[str] = []
+        for para in doc.paragraphs:
+            t = para.text.strip()
+            if t:
+                parts.append(t)
+        for table in doc.tables:
+            for row in table.rows:
+                cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                if cells:
+                    parts.append(" | ".join(cells))
+        return "\n".join(parts).strip()
+
+    if lower.endswith(".txt") or lower.endswith(".md") or lower.endswith(".csv"):
+        for enc in ("utf-8-sig", "utf-8", "cp874", "latin-1"):
+            try:
+                return data.decode(enc).strip()
+            except UnicodeDecodeError:
+                continue
+        return data.decode("utf-8", errors="replace").strip()
+
+    raise ValueError("รองรับเฉพาะไฟล์ .pdf, .docx, .txt, และ .md เท่านั้น")
+
+
+def _format_docx_runs_html(para: DocxParagraph) -> str:
+    parts: list[str] = []
+    for run in para.runs:
+        txt = run.text
+        if not txt:
+            continue
+        escaped = html_lib.escape(txt)
+        if run.bold:
+            escaped = f"<strong>{escaped}</strong>"
+        if run.italic:
+            escaped = f"<em>{escaped}</em>"
+        if run.underline:
+            escaped = f"<u>{escaped}</u>"
+        parts.append(escaped)
+    return "".join(parts).strip() or html_lib.escape(para.text.strip())
+
+
+def extract_template_html_from_upload(filename: str, data: bytes) -> str:
+    """Parse an uploaded reference document (.docx, .pdf, .txt, .md) into clean semantic template HTML."""
+    lower = (filename or "").lower()
+    if lower.endswith(".docx"):
+        doc = DocxDocument(io.BytesIO(data))
+        out: list[str] = []
+        open_list: Optional[str] = None
+
+        def close_list() -> None:
+            nonlocal open_list
+            if open_list:
+                out.append(f"</{open_list}>")
+                open_list = None
+
+        for child in doc.element.body.iterchildren():
+            if isinstance(child, CT_P):
+                para = DocxParagraph(child, doc)
+                raw_text = para.text.strip()
+                if not raw_text:
+                    continue
+                style_name = (para.style.name if para.style else "") or ""
+                style_low = style_name.lower()
+                inner_html = _format_docx_runs_html(para)
+
+                if "title" in style_low or style_low.startswith("heading 1"):
+                    close_list()
+                    out.append(f"<h1>{inner_html}</h1>")
+                elif style_low.startswith("heading 2"):
+                    close_list()
+                    out.append(f"<h2>{inner_html}</h2>")
+                elif style_low.startswith("heading 3") or style_low.startswith("heading 4"):
+                    close_list()
+                    out.append(f"<h3>{inner_html}</h3>")
+                elif "list number" in style_low:
+                    if open_list != "ol":
+                        close_list()
+                        out.append("<ol>")
+                        open_list = "ol"
+                    out.append(f"<li>{inner_html}</li>")
+                elif "list" in style_low or raw_text.startswith(("• ", "- ", "* ")):
+                    if open_list != "ul":
+                        close_list()
+                        out.append("<ul>")
+                        open_list = "ul"
+                    cleaned_li = re.sub(r"^[•\-*]\s+", "", inner_html)
+                    out.append(f"<li>{cleaned_li}</li>")
+                else:
+                    close_list()
+                    out.append(f"<p>{inner_html}</p>")
+
+            elif isinstance(child, CT_Tbl):
+                close_list()
+                table = DocxTable(child, doc)
+                rows_data: list[list[str]] = []
+                for row in table.rows:
+                    cells = [html_lib.escape(c.text.strip()).replace("\n", "<br>") for c in row.cells]
+                    rows_data.append(cells)
+                if rows_data:
+                    header = rows_data[0]
+                    body_rows = rows_data[1:]
+                    tbl_html = [
+                        "<table><thead><tr>"
+                        + "".join(f"<th>{c}</th>" for c in header)
+                        + "</tr></thead><tbody>"
+                    ]
+                    for r in body_rows:
+                        tbl_html.append("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>")
+                    tbl_html.append("</tbody></table>")
+                    out.append("".join(tbl_html))
+
+        close_list()
+        result = "\n".join(out).strip()
+        if not result:
+            raise ValueError("ไฟล์ .docx ไม่มีเนื้อหาที่สามารถนำมาสร้างเทมเพลตได้")
+        return result
+
+    if lower.endswith((".pdf", ".txt", ".md")):
+        raw = extract_text_from_upload(filename, data)
+        if not raw:
+            raise ValueError("ไม่สามารถดึงเนื้อหาจากไฟล์นี้ได้")
+        return markdown_to_clean_html(raw)
+
+    raise ValueError("รองรับเฉพาะไฟล์ .docx, .pdf, .txt, และ .md สำหรับสร้างเทมเพลต")
+
+
+class _VisibleTextExtractor(HTMLParser):
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "iframe", "head", "nav", "footer"}
+    BLOCK_TAGS = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "article", "section", "blockquote"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._parts: list[str] = []
+        self.page_title = ""
+        self._in_title = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = True
+        if t in self.SKIP_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and t in self.BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = False
+        if t in self.SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif self._skip_depth == 0 and t in self.BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title and not self.page_title:
+            self.page_title = data.strip()
+        if self._skip_depth == 0:
+            cleaned = data.strip()
+            if cleaned:
+                self._parts.append(cleaned + " ")
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw.splitlines()]
+        non_empty = [ln for ln in lines if ln]
+        return "\n".join(non_empty)
+
+
+async def extract_text_from_url(url: str) -> tuple[str, str]:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("URL ไม่ถูกต้อง กรุณาระบุ http:// หรือ https://")
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; SarupAI/2.0; +https://sarup.nutthawut.dev)",
+        "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+    }
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        resp = await client.get(url.strip(), headers=headers)
+        resp.raise_for_status()
+        content_type = (resp.headers.get("content-type") or "").lower()
+        text_body = resp.text
+
+    if "text/plain" in content_type or "text/markdown" in content_type:
+        return text_body.strip(), parsed.netloc
+
+    parser = _VisibleTextExtractor()
+    parser.feed(text_body)
+    extracted = parser.get_text()
+    title = html_lib.unescape(parser.page_title).strip() if parser.page_title else parsed.netloc
+    return extracted, title
+
+
+def _inline_md_to_html(text: str) -> str:
+    escaped = html_lib.escape(text)
+    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"__(.+?)__", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", escaped)
+    return escaped
+
+
+def _strip_unsafe_html(html_str: str) -> str:
+    cleaned = re.sub(r"(?is)<script.*?>.*?</script>", "", html_str)
+    cleaned = re.sub(r"(?is)<style.*?>.*?</style>", "", cleaned)
+    cleaned = re.sub(r"(?i)\son\w+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", "", cleaned)
+    cleaned = re.sub(r"(?i)javascript:", "", cleaned)
+    return cleaned.strip()
+
+
+def markdown_to_clean_html(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return "<p></p>"
+
+    fence_match = re.match(r"^```(?:html|markdown|md)?\s*\n([\s\S]*?)\n```\s*$", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    if re.search(r"<(h[1-6]|p|ul|ol|table|div|blockquote)\b", text, re.IGNORECASE):
+        return _strip_unsafe_html(text)
+
+    lines = text.splitlines()
+    out: list[str] = []
+    in_ul = False
+    in_ol = False
+    i = 0
+    n = len(lines)
+
+    def close_lists() -> None:
+        nonlocal in_ul, in_ol
+        if in_ul:
+            out.append("</ul>")
+            in_ul = False
+        if in_ol:
+            out.append("</ol>")
+            in_ol = False
+
+    while i < n:
+        line = lines[i].rstrip()
+        stripped = line.strip()
+
+        if not stripped:
+            close_lists()
+            i += 1
+            continue
+
+        if re.match(r"^([-*_])\1{2,}$", stripped):
+            close_lists()
+            out.append("<hr>")
+            i += 1
+            continue
+
+        if "|" in stripped and i + 1 < n and re.match(r"^[\|\s:-]+$", lines[i + 1].strip()) and "-" in lines[i + 1]:
+            close_lists()
+            header_cells = [c.strip() for c in stripped.strip("|").split("|")]
+            out.append(
+                "<table><thead><tr>"
+                + "".join(f"<th>{_inline_md_to_html(c)}</th>" for c in header_cells)
+                + "</tr></thead><tbody>"
+            )
+            i += 2
+            while i < n and "|" in lines[i].strip():
+                row_cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                out.append("<tr>" + "".join(f"<td>{_inline_md_to_html(c)}</td>" for c in row_cells) + "</tr>")
+                i += 1
+            out.append("</tbody></table>")
+            continue
+
+        h_match = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if h_match:
+            close_lists()
+            level = min(len(h_match.group(1)), 3)
+            out.append(f"<h{level}>{_inline_md_to_html(h_match.group(2).strip())}</h{level}>")
+            i += 1
+            continue
+
+        if stripped.startswith(">"):
+            close_lists()
+            quote_text = stripped.lstrip(">").strip()
+            out.append(f"<blockquote><p>{_inline_md_to_html(quote_text)}</p></blockquote>")
+            i += 1
+            continue
+
+        ul_match = re.match(r"^[-*•]\s+(.+)$", stripped)
+        if ul_match:
+            if in_ol:
+                out.append("</ol>")
+                in_ol = False
+            if not in_ul:
+                out.append("<ul>")
+                in_ul = True
+            out.append(f"<li>{_inline_md_to_html(ul_match.group(1).strip())}</li>")
+            i += 1
+            continue
+
+        ol_match = re.match(r"^\d+[.)]\s+(.+)$", stripped)
+        if ol_match:
+            if in_ul:
+                out.append("</ul>")
+                in_ul = False
+            if not in_ol:
+                out.append("<ol>")
+                in_ol = True
+            out.append(f"<li>{_inline_md_to_html(ol_match.group(1).strip())}</li>")
+            i += 1
+            continue
+
+        close_lists()
+        out.append(f"<p>{_inline_md_to_html(stripped)}</p>")
+        i += 1
+
+    close_lists()
+    return "\n".join(out) if out else "<p></p>"
+
+
+def html_to_plain_text(html_str: str) -> str:
+    if not html_str:
+        return ""
+    parser = _VisibleTextExtractor()
+    parser.feed(html_str)
+    return html_lib.unescape(parser.get_text()).strip()
+
+
+def extract_title_from_html(html_str: str, fallback: str = "เอกสารสรุปใหม่") -> str:
+    m = re.search(r"<h1[^>]*>(.*?)</h1>", html_str or "", re.IGNORECASE | re.DOTALL)
+    if m:
+        clean = html_to_plain_text(m.group(1)).strip()
+        if clean:
+            return clean[:180]
+    return fallback[:180]
+
+
+class _HtmlToMarkdownParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.list_stack: list[tuple[str, int]] = []
+        self.in_table = False
+        self.table_rows: list[list[str]] = []
+        self.current_row: list[str] = []
+        self.current_cell: list[str] = []
+        self.in_cell = False
+
+    def _emit(self, text: str) -> None:
+        if self.in_cell:
+            self.current_cell.append(text)
+        else:
+            self.parts.append(text)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t == "h1":
+            self._emit("\n# ")
+        elif t == "h2":
+            self._emit("\n## ")
+        elif t == "h3":
+            self._emit("\n### ")
+        elif t in ("h4", "h5", "h6"):
+            self._emit("\n#### ")
+        elif t == "p":
+            self._emit("\n")
+        elif t == "br":
+            self._emit("\n")
+        elif t == "hr":
+            self._emit("\n---\n")
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t == "code":
+            self._emit("`")
+        elif t == "blockquote":
+            self._emit("\n> ")
+        elif t == "ul":
+            self.list_stack.append(("ul", 0))
+            self._emit("\n")
+        elif t == "ol":
+            self.list_stack.append(("ol", 0))
+            self._emit("\n")
+        elif t == "li":
+            if self.list_stack:
+                kind, count = self.list_stack[-1]
+                count += 1
+                self.list_stack[-1] = (kind, count)
+                prefix = f"{count}. " if kind == "ol" else "- "
+            else:
+                prefix = "- "
+            self._emit(prefix)
+        elif t == "table":
+            self.in_table = True
+            self.table_rows = []
+        elif t == "tr":
+            self.current_row = []
+        elif t in ("th", "td"):
+            self.in_cell = True
+            self.current_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
+            self._emit("\n")
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t == "code":
+            self._emit("`")
+        elif t == "li":
+            self._emit("\n")
+        elif t in ("ul", "ol"):
+            if self.list_stack:
+                self.list_stack.pop()
+            self._emit("\n")
+        elif t in ("th", "td"):
+            self.in_cell = False
+            cell_text = re.sub(r"\s+", " ", "".join(self.current_cell)).strip()
+            self.current_row.append(cell_text)
+        elif t == "tr":
+            if self.current_row:
+                self.table_rows.append(self.current_row)
+        elif t == "table":
+            self.in_table = False
+            if self.table_rows:
+                col_count = max(len(r) for r in self.table_rows)
+                lines = []
+                for idx, row in enumerate(self.table_rows):
+                    padded = row + [""] * (col_count - len(row))
+                    lines.append("| " + " | ".join(padded) + " |")
+                    if idx == 0:
+                        lines.append("| " + " | ".join(["---"] * col_count) + " |")
+                self.parts.append("\n" + "\n".join(lines) + "\n\n")
+
+    def handle_data(self, data: str) -> None:
+        self._emit(data)
+
+    def get_markdown(self) -> str:
+        raw = html_lib.unescape("".join(self.parts))
+        raw = re.sub(r"\n{3,}", "\n\n", raw)
+        return raw.strip() + "\n"
+
+
+def html_to_markdown(html_str: str) -> str:
+    parser = _HtmlToMarkdownParser()
+    parser.feed(html_str or "")
+    return parser.get_markdown()
+
+
+def _set_cell_shading(cell: Any, fill_hex: str) -> None:
+    tc_pr = cell._tc.get_or_add_tcPr()
+    shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{fill_hex}"/>')
+    tc_pr.append(shd)
+
+
+def _set_table_borders(table: Any, border_color: str = "94A3B8", sz: str = "4", none: bool = False) -> None:
+    tbl_pr = table._tbl.tblPr
+    val = "none" if none else "single"
+    borders = parse_xml(
+        f'<w:tblBorders {nsdecls("w")}>'
+        f'<w:top w:val="{val}" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:left w:val="{val}" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:bottom w:val="{val}" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:right w:val="{val}" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:insideH w:val="{val}" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:insideV w:val="{val}" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f"</w:tblBorders>"
+    )
+    tbl_pr.append(borders)
+
+
+def _add_corporate_letterhead_docx(doc: DocxDocument) -> None:
+    tbl = doc.add_table(rows=1, cols=2)
+    tbl.autofit = True
+    tbl_pr = tbl._tbl.tblPr
+    tbl_pr.append(
+        parse_xml(
+            f'<w:tblBorders {nsdecls("w")}>'
+            '<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+            '<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+            '<w:bottom w:val="single" w:sz="12" w:space="0" w:color="007A5E"/>'
+            '<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+            '<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+            '<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+            "</w:tblBorders>"
+        )
+    )
+    left_p = tbl.cell(0, 0).paragraphs[0]
+    r1 = left_p.add_run("Poonphol")
+    r1.bold = True
+    r1.font.name = "Prompt"
+    r1.font.size = Pt(14)
+    r1.font.color.rgb = RGBColor(0x0E, 0x6B, 0x47)
+
+    r2 = left_p.add_run(" group")
+    r2.bold = True
+    r2.font.name = "Prompt"
+    r2.font.size = Pt(11)
+    r2.font.color.rgb = RGBColor(0xC9, 0xA2, 0x27)
+
+    r_sep = left_p.add_run("  |  ")
+    r_sep.font.name = "Prompt"
+    r_sep.font.size = Pt(11)
+    r_sep.font.color.rgb = RGBColor(0xA1, 0xA1, 0xAA)
+
+    r3 = left_p.add_run("กุ๊ก COOK")
+    r3.bold = True
+    r3.font.name = "Prompt"
+    r3.font.size = Pt(13)
+    r3.font.color.rgb = RGBColor(0xC8, 0x1D, 0x25)
+
+    right_p = tbl.cell(0, 1).paragraphs[0]
+    right_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    r4 = right_p.add_run("#NET ZERO TO SUSTAINABILITY")
+    r4.bold = True
+    r4.font.name = "Prompt"
+    r4.font.size = Pt(10)
+    r4.font.color.rgb = RGBColor(0x00, 0x7A, 0x5E)
+
+    spacer = doc.add_paragraph()
+    spacer.paragraph_format.space_before = Pt(0)
+    spacer.paragraph_format.space_after = Pt(4)
+
+
+class _HtmlToDocxBuilder(HTMLParser):
+    def __init__(self, doc: DocxDocument, is_corporate: bool = False) -> None:
+        super().__init__()
+        self.doc = doc
+        self.is_corporate = is_corporate
+        self.current_para: Any = None
+        self.bold = False
+        self.italic = False
+        self.underline = False
+        self.list_stack: list[str] = []
+        self.in_table = False
+        self.table_class = ""
+        self.table_rows: list[tuple[str, list[tuple[bool, str]]]] = []
+        self.current_row_class = ""
+        self.current_row: list[tuple[bool, str]] = []
+        self.current_cell_is_th = False
+        self.current_cell: list[str] = []
+        self.in_cell = False
+        self.skip_depth = 0
+        self.div_stack: list[str] = []
+        self.banner_buf: list[str] = []
+        self.in_banner = False
+        self.sign_dual_cols: list[list[str]] = []
+        self.in_sign_dual = False
+        self.in_sign_dual_col = False
+        self.current_sign_col: list[str] = []
+
+    def _active_div_classes(self) -> set[str]:
+        classes: set[str] = set()
+        for cls_str in self.div_stack:
+            for c in cls_str.split():
+                classes.add(c)
+        return classes
+
+    def _ensure_para(self, style: Optional[str] = None) -> Any:
+        if self.current_para is None:
+            if style:
+                try:
+                    self.current_para = self.doc.add_paragraph(style=style)
+                except KeyError:
+                    self.current_para = self.doc.add_paragraph()
+            else:
+                self.current_para = self.doc.add_paragraph()
+            active = self._active_div_classes()
+            if "corp-sign-block" in active or "corp-date" in active:
+                self.current_para.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            elif "corp-doc-title" in active or "corp-doc-dept" in active:
+                self.current_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        return self.current_para
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls = attr_map.get("class", "")
+        cls_tokens = set(cls.split())
+
+        if self.skip_depth > 0:
+            self.skip_depth += 1
+            return
+
+        if t == "svg" or "corp-letterhead" in cls_tokens:
+            self.skip_depth = 1
+            return
+
+        if t == "div":
+            self.div_stack.append(cls)
+            if "corp-subject-banner" in cls_tokens:
+                self.in_banner = True
+                self.banner_buf = []
+                self.current_para = None
+                return
+            if "corp-sign-dual" in cls_tokens:
+                self.in_sign_dual = True
+                self.sign_dual_cols = []
+                self.current_para = None
+                return
+            if self.in_sign_dual and not self.in_sign_dual_col:
+                self.in_sign_dual_col = True
+                self.current_sign_col = []
+                return
+            if "corp-doc-title" in cls_tokens:
+                p = self.doc.add_paragraph()
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                self.current_para = p
+                self.bold = True
+                self.underline = True
+                return
+            if "corp-doc-dept" in cls_tokens:
+                p = self.doc.add_paragraph()
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                self.current_para = p
+                self.bold = True
+                return
+            if "corp-date" in cls_tokens:
+                p = self.doc.add_paragraph()
+                p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                self.current_para = p
+                return
+            if "corp-sign-block" in cls_tokens:
+                self.current_para = None
+                return
+            return
+
+        if self.in_banner or self.in_sign_dual_col:
+            if t == "p" and self.in_sign_dual_col:
+                self.current_sign_col.append("\n")
+            return
+
+        if t in ("h1", "h2", "h3", "h4"):
+            level = int(t[1])
+            self.current_para = self.doc.add_heading("", level=min(level, 4))
+        elif t == "p":
+            if not self.in_cell:
+                self.current_para = self.doc.add_paragraph()
+                active = self._active_div_classes()
+                if "corp-sign-block" in active:
+                    self.current_para.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                elif "corp-indent" in cls_tokens:
+                    self.current_para.paragraph_format.first_line_indent = Mm(12)
+        elif t == "blockquote":
+            self.current_para = self.doc.add_paragraph()
+            self.italic = True
+        elif t == "hr":
+            p = self.doc.add_paragraph("─" * 50)
+            p.runs[0].font.size = Pt(9)
+            self.current_para = None
+        elif t == "br":
+            if self.in_cell:
+                self.current_cell.append("\n")
+            elif self.current_para is not None:
+                self.current_para.add_run("\n")
+        elif t in ("strong", "b"):
+            self.bold = True
+        elif t in ("em", "i"):
+            self.italic = True
+        elif t == "u":
+            self.underline = True
+        elif t == "ul":
+            self.list_stack.append("ul")
+        elif t == "ol":
+            self.list_stack.append("ol")
+        elif t == "li":
+            kind = self.list_stack[-1] if self.list_stack else "ul"
+            style = "List Number" if kind == "ol" else "List Bullet"
+            self.current_para = None
+            self._ensure_para(style=style)
+        elif t == "table":
+            self.in_table = True
+            self.table_class = cls
+            self.table_rows = []
+            self.current_para = None
+        elif t == "tr":
+            self.current_row_class = cls
+            self.current_row = []
+        elif t in ("th", "td"):
+            self.in_cell = True
+            self.current_cell_is_th = t == "th"
+            self.current_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self.skip_depth > 0:
+            self.skip_depth -= 1
+            return
+
+        if t == "div":
+            cls = self.div_stack.pop() if self.div_stack else ""
+            cls_tokens = set(cls.split())
+            if "corp-subject-banner" in cls_tokens and self.in_banner:
+                self.in_banner = False
+                banner_text = re.sub(r"\s+", " ", "".join(self.banner_buf)).strip()
+                if banner_text:
+                    btbl = self.doc.add_table(rows=1, cols=1)
+                    _set_table_borders(btbl, border_color="93C5E2", sz="4", none=False)
+                    cell = btbl.cell(0, 0)
+                    _set_cell_shading(cell, "D6EEF8")
+                    bp = cell.paragraphs[0]
+                    bp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    brun = bp.add_run(banner_text)
+                    brun.bold = True
+                    brun.underline = True
+                    brun.font.name = "Prompt"
+                    brun.font.size = Pt(12)
+                    brun.font.color.rgb = RGBColor(0x11, 0x18, 0x27)
+                self.current_para = None
+                return
+            if self.in_sign_dual_col and "corp-sign-dual" not in cls_tokens:
+                self.in_sign_dual_col = False
+                col_text = "".join(self.current_sign_col).strip()
+                self.sign_dual_cols.append([ln.strip() for ln in col_text.splitlines() if ln.strip()])
+                return
+            if "corp-sign-dual" in cls_tokens and self.in_sign_dual:
+                self.in_sign_dual = False
+                if self.sign_dual_cols:
+                    stbl = self.doc.add_table(rows=1, cols=len(self.sign_dual_cols))
+                    _set_table_borders(stbl, none=True)
+                    for idx, lines in enumerate(self.sign_dual_cols):
+                        sp = stbl.cell(0, idx).paragraphs[0]
+                        sp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        sr = sp.add_run("\n".join(lines))
+                        sr.font.name = "Prompt"
+                        sr.font.size = Pt(10.5)
+                self.current_para = None
+                return
+            if "corp-doc-title" in cls_tokens:
+                self.bold = False
+                self.underline = False
+                self.current_para = None
+                return
+            if "corp-doc-dept" in cls_tokens:
+                self.bold = False
+                self.current_para = None
+                return
+            if "corp-date" in cls_tokens or "corp-sign-block" in cls_tokens:
+                self.current_para = None
+                return
+            return
+
+        if self.in_banner or self.in_sign_dual_col:
+            return
+
+        if t in ("h1", "h2", "h3", "h4", "p", "li"):
+            if not self.in_cell:
+                self.current_para = None
+        elif t == "blockquote":
+            self.italic = False
+            self.current_para = None
+        elif t in ("strong", "b"):
+            self.bold = False
+        elif t in ("em", "i"):
+            self.italic = False
+        elif t == "u":
+            self.underline = False
+        elif t in ("ul", "ol"):
+            if self.list_stack:
+                self.list_stack.pop()
+        elif t in ("th", "td"):
+            self.in_cell = False
+            cell_text = re.sub(r"\s+", " ", "".join(self.current_cell)).strip()
+            self.current_row.append((self.current_cell_is_th, cell_text))
+        elif t == "tr":
+            if self.current_row:
+                self.table_rows.append((self.current_row_class, self.current_row))
+        elif t == "table":
+            self.in_table = False
+            if self.table_rows:
+                cols = max(len(r[1]) for r in self.table_rows)
+                table = self.doc.add_table(rows=len(self.table_rows), cols=cols)
+                is_meta = "corp-meta-table" in self.table_class
+                if is_meta:
+                    _set_table_borders(table, none=True)
+                else:
+                    _set_table_borders(table, border_color="94A3B8", sz="4", none=False)
+
+                for r_idx, (r_cls, row) in enumerate(self.table_rows):
+                    row_fill = ""
+                    if "corp-cat-blue" in r_cls:
+                        row_fill = "E8F4FA"
+                    elif "corp-cat-peach" in r_cls:
+                        row_fill = "FDEEE4"
+                    elif "corp-cat-green" in r_cls:
+                        row_fill = "E6F5EC"
+
+                    for c_idx in range(cols):
+                        is_th, val = row[c_idx] if c_idx < len(row) else (False, "")
+                        cell = table.cell(r_idx, c_idx)
+                        p = cell.paragraphs[0]
+                        run = p.add_run(val)
+                        run.font.name = "Prompt"
+                        run.font.size = Pt(10.5)
+                        if is_meta and c_idx == 0:
+                            run.bold = True
+                        elif is_th or (not is_meta and r_idx == 0 and any(x[0] for x in row)):
+                            run.bold = True
+                            if self.is_corporate or "corp-table" in self.table_class:
+                                _set_cell_shading(cell, "D6EEF8")
+                            else:
+                                _set_cell_shading(cell, "F4F4F5")
+                        elif row_fill:
+                            run.bold = True
+                            _set_cell_shading(cell, row_fill)
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0:
+            return
+        text = html_lib.unescape(data)
+        if not text:
+            return
+        if self.in_banner:
+            self.banner_buf.append(text)
+            return
+        if self.in_sign_dual_col:
+            self.current_sign_col.append(text)
+            return
+        if self.in_cell:
+            self.current_cell.append(text)
+            return
+        if not text.strip() and self.current_para is None:
+            return
+        para = self._ensure_para()
+        run = para.add_run(text)
+        run.bold = self.bold
+        run.italic = self.italic
+        run.underline = self.underline
+        run.font.name = "Prompt"
+
+
+def html_to_docx_bytes(title: str, html_str: str, page_orientation: str = "portrait") -> bytes:
+    doc = DocxDocument()
+
+    section = doc.sections[0]
+    if (page_orientation or "portrait").lower() == "landscape":
+        section.orientation = WD_ORIENT.LANDSCAPE
+        section.page_width = Mm(297)
+        section.page_height = Mm(210)
+    else:
+        section.orientation = WD_ORIENT.PORTRAIT
+        section.page_width = Mm(210)
+        section.page_height = Mm(297)
+    section.top_margin = Mm(18)
+    section.bottom_margin = Mm(18)
+    section.left_margin = Mm(20)
+    section.right_margin = Mm(20)
+
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Prompt"
+    normal_style.font.size = Pt(11)
+
+    raw_html = html_str or ""
+    is_corp = ("corp-letterhead" in raw_html) or ("NET ZERO TO SUSTAINABILITY" in raw_html)
+    if is_corp:
+        _add_corporate_letterhead_docx(doc)
+    elif not re.search(r"<h1\b", raw_html, re.IGNORECASE) and title:
+        doc.add_heading(title, level=1)
+
+    builder = _HtmlToDocxBuilder(doc, is_corporate=is_corp)
+    builder.feed(raw_html)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
