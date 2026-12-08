@@ -30,6 +30,7 @@ from app.ai_client import (
     extract_text_from_upload,
     extract_text_from_url,
     extract_title_from_html,
+    fetch_verified_web_enrichment,
     get_effective_ai_config,
     html_to_docx_bytes,
     html_to_markdown,
@@ -189,6 +190,7 @@ class AdminSettingsPatchPayload(BaseModel):
     groq_llm_model: Optional[str] = None
     groq_whisper_model: Optional[str] = None
     whisper_engine: Optional[str] = None
+    web_enrich_default: Optional[bool] = None
     prompt_executive: Optional[str] = None
     prompt_bullets: Optional[str] = None
     prompt_meeting: Optional[str] = None
@@ -770,7 +772,12 @@ async def api_summarize(
                 folder_id = int(body["folder_id"])
             except (TypeError, ValueError):
                 folder_id = None
-        if body.get("template_id") not in (None, "", 0, "0"):
+        if body.get("web_enrich") is not None:
+            web_enrich = str(body.get("web_enrich")).strip().lower() in ("1", "true", "yes", "on")
+        if str(body.get("template_id") or "").strip() == "ppg_context":
+            ppg_context_mode = True
+            template_id = None
+        elif body.get("template_id") not in (None, "", 0, "0"):
             try:
                 template_id = int(body["template_id"])
             except (TypeError, ValueError):
@@ -2164,6 +2171,7 @@ def api_admin_get_settings(_admin: dict[str, Any] = Depends(require_admin)):
             "groq_llm_model": cfg["groq_llm_model"],
             "groq_whisper_model": cfg["groq_whisper_model"],
             "whisper_engine": cfg["whisper_engine"],
+            "web_enrich_default": str(get_all_settings().get("web_enrich_default", "0")).lower() in ("1", "true", "yes", "on"),
             "prompt_executive": cfg["prompt_executive"],
             "prompt_bullets": cfg["prompt_bullets"],
             "prompt_meeting": cfg["prompt_meeting"],
@@ -2187,6 +2195,7 @@ def api_admin_patch_settings(
         "groq_llm_model": payload.groq_llm_model,
         "groq_whisper_model": payload.groq_whisper_model,
         "whisper_engine": payload.whisper_engine,
+        "web_enrich_default": ("1" if payload.web_enrich_default else "0") if payload.web_enrich_default is not None else None,
         "prompt_executive": payload.prompt_executive,
         "prompt_bullets": payload.prompt_bullets,
         "prompt_meeting": payload.prompt_meeting,
@@ -2223,6 +2232,7 @@ def api_admin_patch_settings(
             "groq_llm_model": cfg["groq_llm_model"],
             "groq_whisper_model": cfg["groq_whisper_model"],
             "whisper_engine": cfg["whisper_engine"],
+            "web_enrich_default": str(get_all_settings().get("web_enrich_default", "0")).lower() in ("1", "true", "yes", "on"),
             "prompt_executive": cfg["prompt_executive"],
             "prompt_bullets": cfg["prompt_bullets"],
             "prompt_meeting": cfg["prompt_meeting"],
@@ -2712,6 +2722,8 @@ async def _run_bg_summarize_job(
     uploaded_filename = params["uploaded_filename"]
     uploaded_path = params["uploaded_path"]
     uploaded_file_record_id = params["uploaded_file_record_id"]
+    ppg_context_mode = bool(params.get("ppg_context_mode"))
+    web_enrich = bool(params.get("web_enrich"))
 
     current_step = 2
     try:
@@ -2789,20 +2801,33 @@ async def _run_bg_summarize_job(
                 tpl_name = tpl_row.get("name") or None
 
         cfg = get_effective_ai_config()
-        model_label = model_override or cfg["model"]
+        model_label = model_override or (f"groq/{cfg['groq_llm_model']}" if cfg.get("ai_provider") == "groq" and cfg.get("groq_api_key") else cfg["model"])
+
+        web_sources: list[dict[str, str]] = []
+        if web_enrich:
+            _update_bg_job(
+                job_id,
+                status="running",
+                step_index=3,
+                progress_pct=52,
+                step_detail="กำลังค้นคว้าข้อมูลอ้างอิงที่เชื่อถือได้จากอินเทอร์เน็ต...",
+            )
+            web_sources = await fetch_verified_web_enrichment(fallback_title, extracted_text)
+
+        web_note = f" + อ้างอิงเว็บ {len(web_sources)} แหล่ง" if web_sources else ""
         _update_bg_job(
             job_id,
             status="running",
             step_index=3,
             progress_pct=62,
-            step_detail=f"ส่งให้ AI LLM ({model_label}) วิเคราะห์เนื้อหา {len(extracted_text):,} ตัวอักษร...",
+            step_detail=f"ส่งให้ AI LLM ({model_label}) วิเคราะห์เนื้อหา {len(extracted_text):,} ตัวอักษร{web_note}...",
         )
 
         stored_source = extracted_text[:120_000]
         input_preview = re.sub(r"\s+", " ", extracted_text).strip()[:300]
         date_th = now_thai_date_str()
         author_name = user.get("display_name") or user.get("username") or "ผู้จัดทำเอกสาร"
-        use_poonphol = is_poonphol_template(tpl_name, tpl_html) or (tone == "corporate_memo")
+        use_poonphol = ppg_context_mode or is_poonphol_template(tpl_name, tpl_html) or (tone == "corporate_memo")
         is_dual_sign = bool(tpl_html and "corp-sign-dual" in tpl_html)
 
         system_prompt = build_summary_system_prompt(
@@ -2815,6 +2840,8 @@ async def _run_bg_summarize_job(
             cfg=cfg,
             date_th=date_th,
             author=author_name,
+            ppg_context_mode=ppg_context_mode,
+            web_sources=web_sources,
         )
 
         ai_res = await smart_summarize_text(
@@ -3048,6 +3075,9 @@ async def api_start_summarize_job(
     uploaded_filename = ""
     uploaded_path = ""
     uploaded_file_record_id: Optional[int] = None
+    ppg_context_mode = False
+    default_web_enrich = str(get_all_settings().get("web_enrich_default", "0")).lower() in ("1", "true", "yes", "on")
+    web_enrich = default_web_enrich
 
     if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
         form = await request.form()
@@ -3062,11 +3092,17 @@ async def api_start_summarize_job(
         custom_prompt = str(form.get("custom_prompt") or "").strip()
         title_input = str(form.get("title") or "").strip()
         model_override = str(form.get("model") or "").strip() or None
+        raw_we = form.get("web_enrich")
+        if raw_we is not None and str(raw_we).strip() != "":
+            web_enrich = str(raw_we).strip().lower() in ("1", "true", "yes", "on")
         raw_fid = str(form.get("folder_id") or "").strip()
         if raw_fid.isdigit():
             folder_id = int(raw_fid)
         raw_tid = str(form.get("template_id") or "").strip()
-        if raw_tid.isdigit():
+        if raw_tid == "ppg_context":
+            ppg_context_mode = True
+            template_id = None
+        elif raw_tid.isdigit():
             template_id = int(raw_tid)
         raw_uid = str(form.get("upload_id") or "").strip()
         upload = form.get("file")
@@ -3106,7 +3142,12 @@ async def api_start_summarize_job(
                 folder_id = int(body["folder_id"])
             except (TypeError, ValueError):
                 folder_id = None
-        if body.get("template_id") not in (None, "", 0, "0"):
+        if body.get("web_enrich") is not None:
+            web_enrich = str(body.get("web_enrich")).strip().lower() in ("1", "true", "yes", "on")
+        if str(body.get("template_id") or "").strip() == "ppg_context":
+            ppg_context_mode = True
+            template_id = None
+        elif body.get("template_id") not in (None, "", 0, "0"):
             try:
                 template_id = int(body["template_id"])
             except (TypeError, ValueError):
@@ -3169,6 +3210,8 @@ async def api_start_summarize_job(
                 "uploaded_filename": uploaded_filename,
                 "uploaded_path": uploaded_path,
                 "uploaded_file_record_id": uploaded_file_record_id,
+                "ppg_context_mode": ppg_context_mode,
+                "web_enrich": web_enrich,
             },
         )
     )

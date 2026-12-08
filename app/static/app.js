@@ -845,6 +845,8 @@
     const detailLevel = $('sum-detail-level').value || 'deep';
     const tone = $('sum-tone').value || 'human_natural';
     const templateId = $('sum-template-select').value || '';
+    const templateIdPayload = templateId === 'ppg_context' ? 'ppg_context' : (templateId ? Number(templateId) : undefined);
+    const webEnrich = Boolean($('sum-web-enrich')?.checked);
 
     if (mode === 'custom' && !customPrompt) {
       showIsland('กรุณากรอกคำสั่งกำหนดเอง (Custom Prompt)', 'error');
@@ -867,7 +869,8 @@
           mode,
           detail_level: detailLevel,
           tone,
-          template_id: templateId ? Number(templateId) : undefined,
+          template_id: templateIdPayload,
+          web_enrich: webEnrich,
           title: title || undefined,
           folder_id: folderId ? Number(folderId) : undefined,
           custom_prompt: customPrompt || undefined,
@@ -880,6 +883,7 @@
         fd.append('tone', tone);
         fd.append('file', state.selectedFile);
         if (templateId) fd.append('template_id', templateId);
+        fd.append('web_enrich', webEnrich ? '1' : '0');
         if (title) fd.append('title', title);
         if (folderId) fd.append('folder_id', folderId);
         if (customPrompt) fd.append('custom_prompt', customPrompt);
@@ -936,7 +940,8 @@
           mode,
           detail_level: detailLevel,
           tone,
-          template_id: templateId ? Number(templateId) : undefined,
+          template_id: templateIdPayload,
+          web_enrich: webEnrich,
           title: title || undefined,
           folder_id: folderId ? Number(folderId) : undefined,
           custom_prompt: customPrompt || undefined,
@@ -952,6 +957,7 @@
         const lang = $('audio-transcribe-lang').value || 'th';
         if (lang) fd.append('language', lang);
         if (templateId) fd.append('template_id', templateId);
+        fd.append('web_enrich', webEnrich ? '1' : '0');
         if (title) fd.append('title', title);
         if (folderId) fd.append('folder_id', folderId);
         if (customPrompt) fd.append('custom_prompt', customPrompt);
@@ -962,7 +968,8 @@
           mode,
           detail_level: detailLevel,
           tone,
-          template_id: templateId ? Number(templateId) : undefined,
+          template_id: templateIdPayload,
+          web_enrich: webEnrich,
           text: transcript,
           transcript,
           title: title || undefined,
@@ -1776,7 +1783,8 @@
     const prev = sel.value;
 
     sel.innerHTML =
-      '<option value="">สรุปอิสระละเอียดตามบริบทจริง (ไม่ยึดเทมเพลต — แนะนำ)</option>' +
+      '<option value="ppg_context">รายงานบันทึกการประชุมละเอียด (หัวกระดาษ PPG + สรุปตามบริบทจริง — แนะนำ)</option>' +
+      '<option value="">สรุปอิสระละเอียดตามบริบทจริง (ไม่ใส่หัวกระดาษองค์กร)</option>' +
       state.templates
         .map((t) => {
           const prefix = t.is_primary ? '★ [องค์กร] ' : '';
@@ -1784,10 +1792,12 @@
         })
         .join('');
 
-    if (prev && state.templates.some((t) => String(t.id) === String(prev))) {
+    if (prev === 'ppg_context' || (prev && state.templates.some((t) => String(t.id) === String(prev)))) {
       sel.value = prev;
-    } else {
+    } else if (state.templateUserChanged && prev === '') {
       sel.value = '';
+    } else {
+      sel.value = 'ppg_context';
     }
   }
 
@@ -2047,6 +2057,10 @@
       if ($('set-groq-llm-model')) $('set-groq-llm-model').value = s.groq_llm_model || 'llama-3.3-70b-versatile';
       if ($('set-groq-whisper-model')) $('set-groq-whisper-model').value = s.groq_whisper_model || 'whisper-large-v3-turbo';
       if ($('set-whisper-engine')) $('set-whisper-engine').value = s.whisper_engine || 'auto';
+      if ($('set-web-enrich-default')) $('set-web-enrich-default').checked = Boolean(s.web_enrich_default);
+      if ($('sum-web-enrich') && !state.webEnrichUserTouched) {
+        $('sum-web-enrich').checked = Boolean(s.web_enrich_default);
+      }
     } catch (_) {
       // ignore
     }
@@ -2190,6 +2204,9 @@
     });
     document.querySelectorAll('#mode-cards-grid .mode-card').forEach((card) => {
       card.addEventListener('click', () => setSumMode(card.dataset.mode));
+    });
+    $('sum-web-enrich')?.addEventListener('change', () => {
+      state.webEnrichUserTouched = true;
     });
     $('sum-template-select')?.addEventListener('change', (e) => {
       state.templateUserChanged = true;
@@ -2723,6 +2740,7 @@
         groq_llm_model: ($('set-groq-llm-model')?.value || '').trim() || 'llama-3.3-70b-versatile',
         groq_whisper_model: $('set-groq-whisper-model')?.value || 'whisper-large-v3-turbo',
         whisper_engine: $('set-whisper-engine')?.value || 'auto',
+        web_enrich_default: Boolean($('set-web-enrich-default')?.checked),
         prompt_executive: $('set-system-prompt').value.trim() || undefined,
       };
       const apiKey = $('set-ai-api-key').value.trim();

@@ -434,6 +434,132 @@ async def call_ai_chat(
     raise RuntimeError(f"AI Gateway request failed: {last_err}")
 
 
+PPG_CONTEXT_MEETING_RULES = (
+    "รูปแบบรายงานบันทึกการประชุมองค์กร (PPG — Poonphol Group / กุ๊ก) แบบละเอียดใช้งานได้จริง:\n"
+    "1. เริ่มต้นด้วยกล่องสรุปผู้บริหารสั้นๆ (<div class=\"corp-exec-box\"><strong>สาระสำคัญสำหรับผู้บริหาร (Executive Highlights)</strong><ul>...</ul></div>) 3–5 ข้อหลักที่จับประเด็นได้ทันที\n"
+    "2. จัดแบ่งหัวข้อเนื้อหาหลัก (<h2>1. ...</h2>, <h2>2. ...</h2>, ...) **ตามหัวข้อและบริบทจริงที่พูดคุยในต้นฉบับเท่านั้น** — ห้ามบังคับสร้างหัวข้อเทมเพลตที่ไม่ได้พูดถึง และห้ามใส่ข้อความตัวอย่าง\n"
+    "3. ในแต่ละหัวข้อให้เขียนอธิบายอย่างละเอียด ครบถ้วนทุกตัวเลข วันที่ ราคา ปริมาณ ชื่อโครงการ หน่วยงาน ข้อดี/ข้อจำกัด ประเด็นปัญหา และแนวทางแก้ไขที่ปรากฏจริง\n"
+    "4. หากมีข้อมูลเปรียบเทียบ ตัวเลข หรือรายการงานที่ต้องดำเนินการ (Action Items / มติที่ประชุม) ให้จัดทำเป็นตาราง HTML สะอาด (<table class=\"corp-table\"><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table>) ที่มีคอลัมน์ชัดเจน เช่น ลำดับ | ประเด็น / งานที่ต้องดำเนินการ | ผู้รับผิดชอบ | กำหนดเวลา | หมายเหตุ\n"
+    "5. ใช้ภาษาไทยทางการองค์กรที่สละสลวย เป็นธรรมชาติเหมือนเลขานุการ/นักวิเคราะห์อาวุโสเขียนรายงานส่งผู้บริหารจริง ไม่มีอีโมจิ ไม่มีคำสำนวนแชทบอท (ไม่ต้องสร้างหัวกระดาษโลโก้หรือบล็อกลายเซ็นเอง เพราะระบบจะห่อหุ้มหัวกระดาษ PPG และบล็อกลงนามให้อัตโนมัติ)\n"
+    "6. ส่งคืนเป็น HTML สะอาด (ไม่ใส่แท็ก <html>, <head>, <body> และไม่ใส่ ```html)"
+)
+
+
+async def fetch_verified_web_enrichment(
+    title: str,
+    text: str,
+    max_sources: int = 4,
+) -> list[dict[str, str]]:
+    """Fetch verified background/technical references from Wikipedia (TH) & DuckDuckGo for confident enrichment."""
+    raw_seed = f"{title or ''}\n{(text or '')[:1800]}".strip()
+    if not raw_seed:
+        return []
+
+    # Ask LLM to extract 2 concise, high-signal Thai/technical search queries (fast, low tokens)
+    queries: list[str] = []
+    try:
+        q_res = await call_ai_chat(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "สกัดคำค้นหาสั้นๆ 1–2 คำค้น (บรรทัดละ 1 คำค้น ไม่มีเลขข้อ ไม่มีเครื่องหมายคำพูด) "
+                        "สำหรับค้นหาข้อมูลทางวิชาการ มาตรฐาน หรือบริบทองค์กรที่เกี่ยวข้องกับเนื้อหานี้จากอินเทอร์เน็ต "
+                        "เฉพาะหัวข้อที่ชัดเจนและเป็นข้อเท็จจริง"
+                    ),
+                },
+                {"role": "user", "content": raw_seed[:1600]},
+            ],
+            temperature=0.1,
+            max_tokens=80,
+        )
+        for ln in (q_res.get("content") or "").splitlines():
+            q = re.sub(r"^[\d\.\-\*\s\"']+", "", ln).strip().strip("\"'")
+            if 4 <= len(q) <= 80 and q not in queries:
+                queries.append(q)
+            if len(queries) >= 2:
+                break
+    except Exception:
+        pass
+
+    if not queries and title and len(title.strip()) >= 4:
+        clean_t = re.sub(r"^(สรุปเสียง:|สรุปไฟล์:|สรุปเว็บ:|สรุป:)\s*", "", title.strip())
+        if len(clean_t) >= 4:
+            queries.append(clean_t[:70])
+
+    if not queries:
+        return []
+
+    sources: list[dict[str, str]] = []
+    seen_titles: set[str] = set()
+    headers = {"User-Agent": "SarupAI/3.8 (+https://sarup.nutthawut.dev)"}
+
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
+        # 1. Thai Wikipedia API (high-confidence factual encyclopedia)
+        for q in queries[:2]:
+            try:
+                resp = await client.get(
+                    "https://th.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": q,
+                        "srlimit": 2,
+                        "format": "json",
+                        "utf8": 1,
+                    },
+                )
+                if resp.status_code == 200:
+                    hits = ((resp.json() or {}).get("query") or {}).get("search") or []
+                    for h in hits:
+                        t = str(h.get("title") or "").strip()
+                        snip = re.sub(r"<[^>]+>", "", str(h.get("snippet") or "")).strip()
+                        if t and snip and t not in seen_titles:
+                            seen_titles.add(t)
+                            sources.append(
+                                {
+                                    "source": "Wikipedia (TH)",
+                                    "title": t,
+                                    "snippet": html_lib.unescape(snip)[:360],
+                                    "url": f"https://th.wikipedia.org/wiki/{t.replace(' ', '_')}",
+                                }
+                            )
+            except Exception:
+                pass
+
+        # 2. DuckDuckGo HTML lightweight search (verified public snippets)
+        if len(sources) < max_sources:
+            try:
+                resp = await client.post(
+                    "https://html.duckduckgo.com/html/",
+                    data={"q": queries[0], "kl": "th-th"},
+                )
+                if resp.status_code == 200:
+                    html_txt = resp.text
+                    blocks = re.findall(
+                        r'class="result__a"[^>]*>(.*?)</a>.*?class="result__snippet"[^>]*>(.*?)</a>',
+                        html_txt,
+                        re.DOTALL | re.IGNORECASE,
+                    )
+                    for raw_t, raw_s in blocks[:3]:
+                        t = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_t)).strip()
+                        s = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_s)).strip()
+                        if t and s and t not in seen_titles and len(sources) < max_sources:
+                            seen_titles.add(t)
+                            sources.append(
+                                {
+                                    "source": "Web Search",
+                                    "title": t[:140],
+                                    "snippet": s[:360],
+                                    "url": "",
+                                }
+                            )
+            except Exception:
+                pass
+
+    return sources[:max_sources]
+
+
 def build_summary_system_prompt(
     mode: str,
     detail_level: str = "deep",
@@ -444,6 +570,8 @@ def build_summary_system_prompt(
     cfg: Optional[dict[str, str]] = None,
     date_th: Optional[str] = None,
     author: Optional[str] = None,
+    ppg_context_mode: bool = False,
+    web_sources: Optional[list[dict[str, str]]] = None,
 ) -> str:
     cfg = cfg or get_effective_ai_config()
     dt_th = date_th or now_thai_date_str()
@@ -452,7 +580,7 @@ def build_summary_system_prompt(
 
     base_prompt = cfg.get(f"prompt_{mode}") or cfg["prompt_executive"]
     detail_guide = DETAIL_LEVEL_GUIDES.get(detail_level, DETAIL_LEVEL_GUIDES["deep"])
-    effective_tone = "corporate_memo" if (is_corp and tone == "human_natural") else tone
+    effective_tone = "corporate_memo" if ((is_corp or ppg_context_mode) and tone == "human_natural") else tone
     tone_guide = TONE_GUIDES.get(effective_tone, TONE_GUIDES["human_natural"])
 
     sections = [
@@ -463,7 +591,9 @@ def build_summary_system_prompt(
         HUMAN_WRITING_RULES,
     ]
 
-    if is_corp:
+    if ppg_context_mode and not template_html:
+        sections.append(PPG_CONTEXT_MEETING_RULES)
+    elif is_corp:
         sections.append(POONPHOL_CORPORATE_WRITING_RULES)
     elif not template_html:
         sections.append(FREEFORM_DEEP_CONTEXT_RULES)
@@ -481,6 +611,20 @@ def build_summary_system_prompt(
             "แทนที่ข้อความตัวอย่างและตัวแปร {{title}} ด้วยข้อมูลจริงจากต้นฉบับ (หากหัวข้อใดไม่มีข้อมูลในต้นฉบับให้ระบุ 'ไม่ระบุในต้นฉบับ') "
             "และส่งคืนเป็น HTML ที่สะอาด (โดยคง class ของเทมเพลตไว้ครบถ้วน และไม่ต้องใส่แท็ก <html> หรือ <body>):\n\n"
             f"{tpl_prepared}"
+        )
+
+    if web_sources:
+        ref_lines = [
+            f"- [{s['source']}] {s['title']}: {s['snippet']}"
+            for s in web_sources
+        ]
+        sections.append(
+            "ข้อมูลอ้างอิงเพิ่มเติมที่ค้นพบจากอินเทอร์เน็ต (เปิดโหมดเสริมข้อมูลอ้างอิง):\n"
+            "หลักการใช้ข้อมูลอ้างอิงนี้:\n"
+            "1. ใช้เสริมคำอธิบายศัพท์เทคนิค มาตรฐาน หรือบริบทประกอบ **เฉพาะส่วนที่มั่นใจว่าตรงกับประเด็นในต้นฉบับจริงเท่านั้น**\n"
+            "2. ห้ามแต่งเติมข้อเท็จจริงหรือมติการประชุมที่ไม่ได้พูดจริง\n"
+            "3. ให้สรุปข้อมูลอ้างอิงที่นำมาเสริมไว้ในกล่อง <div class=\"corp-web-ref\"><strong>ข้อมูลอ้างอิงเพิ่มเติมจากแหล่งภายนอก (Verified Reference)</strong><ul>...</ul></div> ท้ายเอกสารพร้อมระบุชื่อแหล่งอ้างอิงให้ชัดเจน\n\n"
+            + "\n".join(ref_lines)
         )
 
     if custom_prompt:
@@ -639,7 +783,7 @@ async def smart_summarize_text(
             {"role": "system", "content": guarded_sys},
             {"role": "user", "content": f"เนื้อหาต้นฉบับ:\n\n{cleaned}"},
         ]
-        res = await call_ai_chat(messages, model=model, temperature=0.15, max_tokens=3072)
+        res = await call_ai_chat(messages, model=model, temperature=0.15, max_tokens=4096)
         res["content"] = sanitize_thai_llm_output(res["content"])
         return res
 
@@ -687,7 +831,7 @@ async def smart_summarize_text(
         ],
         model=model_used or model,
         temperature=0.15,
-        max_tokens=3072,
+        max_tokens=4096,
     )
     total_latency += float(final_res["latency_ms"])
     return {
@@ -869,7 +1013,7 @@ async def refine_document_with_findings(
         ],
         model=model,
         temperature=0.25,
-        max_tokens=3072,
+        max_tokens=4096,
     )
     refined_html = markdown_to_clean_html(ai_res["content"])
     return {
