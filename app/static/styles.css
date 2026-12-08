@@ -790,12 +790,15 @@ body.sidebar-collapsed .main-wrapper {
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
   border: 1px solid var(--border);
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .selected-file-card {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
 }
 
 .selected-file-row {
@@ -803,9 +806,30 @@ body.sidebar-collapsed .main-wrapper {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
-.selected-file-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.selected-file-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.selected-file-info > div {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.selected-file-row > button,
+.selected-file-card > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 
 .file-badge {
   padding: 3px 8px;
@@ -817,8 +841,21 @@ body.sidebar-collapsed .main-wrapper {
   flex-shrink: 0;
 }
 
-.selected-file-name { font-weight: 500; font-size: 0.86rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.selected-file-size { font-size: 0.74rem; color: var(--text-secondary); }
+.selected-file-name {
+  font-weight: 500;
+  font-size: 0.86rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.selected-file-size {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .audio-player {
   width: 100%;
@@ -2586,4 +2623,7 @@ table.corp-table td {
   .bg-job-pill { padding: 4px 8px; font-size: 0.71rem; }
   .health-head-actions { width: 100%; }
   .health-head-actions button { flex: 1 1 auto; justify-content: center; }
+  .audio-transcribe-row { flex-direction: column; align-items: stretch; }
+  .audio-transcribe-row select,
+  .audio-transcribe-row button { width: 100%; justify-content: center; }
 }
