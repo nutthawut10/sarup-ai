@@ -45,7 +45,7 @@ def _get_or_create_jwt_secret() -> str:
         return secrets.token_urlsafe(48)
 
 
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.1.0"
 
 STORAGE_ENGINE = os.getenv("SARUP_STORAGE", "sqlite").strip().lower()
 MYSQL_HOST = os.getenv("SARUP_MYSQL_HOST", "db.nutthawut.dev").strip()

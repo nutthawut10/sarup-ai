@@ -1394,6 +1394,37 @@
     updateEditorStats();
   }
 
+  function toggleHighlightSelection() {
+    const editor = $('a4-editor');
+    if (!editor) return;
+    editor.focus();
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+      showToast('กรุณาคลุมข้อความที่ต้องการไฮไลต์ก่อน', 'info');
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.commonAncestorContainer)) return;
+    // If already inside a <mark>, unwrap it
+    const parentMark = range.commonAncestorContainer.nodeType === 1
+      ? range.commonAncestorContainer.closest?.('mark')
+      : range.commonAncestorContainer.parentElement?.closest?.('mark');
+    if (parentMark && editor.contains(parentMark)) {
+      const frag = document.createDocumentFragment();
+      while (parentMark.firstChild) frag.appendChild(parentMark.firstChild);
+      parentMark.replaceWith(frag);
+    } else {
+      const mark = document.createElement('mark');
+      mark.className = 'hl';
+      try {
+        range.surroundContents(mark);
+      } catch (_) {
+        document.execCommand('insertHTML', false, `<mark class="hl">${sel.toString()}</mark>`);
+      }
+    }
+    markDocDirty();
+  }
+
   /* In-Editor AI Assistant */
   function captureEditorSelection() {
     const sel = window.getSelection();
@@ -2424,6 +2455,8 @@
     });
     $('btn-insert-table')?.addEventListener('click', insertTable3x3);
     $('btn-insert-hr')?.addEventListener('click', insertDivider);
+    $('btn-toggle-highlight')?.addEventListener('mousedown', (e) => e.preventDefault());
+    $('btn-toggle-highlight')?.addEventListener('click', toggleHighlightSelection);
     $('btn-insert-pagebreak')?.addEventListener('click', insertPageBreak);
     $('btn-toggle-orientation')?.addEventListener('click', () => {
       applyOrientation(state.currentDoc.page_orientation === 'landscape' ? 'portrait' : 'landscape');

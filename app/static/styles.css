@@ -2786,6 +2786,90 @@ table.corp-table td {
   border-top: 1px solid var(--border);
 }
 
+/* ==================== HUMAN-LIKE EDITORIAL TYPOGRAPHY & HIGHLIGHTS (v4.1) ==================== */
+.a4-editor,
+.share-paper {
+  line-height: 1.75;
+}
+
+.a4-editor p,
+.share-paper p {
+  margin: 0 0 11px;
+}
+
+.a4-editor h2,
+.share-paper h2 {
+  margin: 20px 0 10px;
+  padding-bottom: 5px;
+  border-bottom: 1.5px solid #E2E8F0;
+}
+
+.a4-editor h3,
+.share-paper h3 {
+  margin: 15px 0 8px;
+}
+
+.a4-editor ul,
+.a4-editor ol,
+.share-paper ul,
+.share-paper ol {
+  margin: 6px 0 12px;
+  padding-left: 22px;
+}
+
+.a4-editor li,
+.share-paper li {
+  margin-bottom: 6px;
+}
+
+.a4-editor hr,
+.share-paper hr {
+  border: none;
+  border-top: 1px solid #CBD5E1;
+  margin: 18px 0;
+}
+
+.a4-editor u,
+.share-paper u {
+  text-decoration: underline;
+  text-decoration-color: #0F766E;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+
+.a4-editor mark,
+.share-paper mark,
+.a4-editor mark.hl,
+.share-paper mark.hl {
+  background: #FEF08A;
+  color: #18181B;
+  padding: 1px 4px;
+  border-radius: 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
+}
+
+.a4-editor mark.hl-green,
+.share-paper mark.hl-green {
+  background: #BBF7D0;
+  color: #064E3B;
+}
+
+.a4-editor mark.hl-blue,
+.share-paper mark.hl-blue {
+  background: #BAE6FD;
+  color: #0C4A6E;
+}
+
+.tb-highlight-btn {
+  background: linear-gradient(180deg, #FEF9C3 0%, #FEF08A 100%);
+  border-color: #EAB308 !important;
+  color: #713F12 !important;
+  font-weight: 600;
+}
+
 /* ==================== MULTI-PAGE A4 WORKSPACE & PRINT PAGINATION ==================== */
 .a4-paper.portrait {
   background-image: repeating-linear-gradient(

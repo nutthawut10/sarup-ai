@@ -12,7 +12,8 @@ from urllib.parse import urlparse
 import httpx
 from docx import Document as DocxDocument
 from docx.enum.section import WD_ORIENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls
 from docx.oxml.table import CT_Tbl
@@ -36,11 +37,12 @@ from app.database import (
 
 HUMAN_WRITING_RULES = (
     "กฎการเขียนภาษาไทยและภาษาอังกฤษแบบมืออาชีพ (ต้องปฏิบัติตามอย่างเคร่งครัด):\n"
-    "1. เขียนให้เป็นธรรมชาติเหมือนมนุษย์ผู้เชี่ยวชาญเรียบเรียงเอง อ่านลื่นไหล ตรงประเด็น ไม่เยิ่นเย้อ\n"
+    "1. เขียนให้เป็นธรรมชาติเหมือนมนุษย์ผู้เชี่ยวชาญเรียบเรียงเอง อ่านลื่นไหล แบ่งย่อหน้าเว้นบรรทัดสบายตา ไม่เขียนเป็นก้อนข้อความยาวติดกันเป็นพืด\n"
     "2. ห้ามใช้คำเปิดหรือคำสรุปแบบ AI สำเร็จรูป เช่น 'ในยุคปัจจุบัน', 'โดยสรุปแล้วสามารถกล่าวได้ว่า', "
     "'กล่าวโดยสรุป', 'จากข้อมูลข้างต้นสามารถสรุปได้ว่า', 'ทั้งนี้ทั้งนั้น', 'นับว่าเป็นสิ่งสำคัญอย่างยิ่ง'\n"
-    "3. ห้ามใส่อีโมจิ (Emoji) พร่ำเพรื่อในเนื้อหาเอกสาร ใช้หัวข้อและโครงสร้างที่สะอาดตาแทน\n"
-    "4. รักษาข้อเท็จจริง ตัวเลข วันที่ จำนวนเงิน เปอร์เซ็นต์ ชื่อบุคคล ชื่อหน่วยงาน และมติที่ประชุมให้ตรงตามต้นฉบับทุกประการ ห้ามแต่งเติมข้อมูลที่ไม่มีในต้นฉบับ"
+    "3. ห้ามใส่อีโมจิ (Emoji) พร่ำเพรื่อในเนื้อหาเอกสาร ใช้หัวข้อ เส้นคั่น (<hr>) ตัวหนา (<strong>) ขีดเส้นใต้ (<u>) และไฮไลต์ (<mark>) อย่างพอเหมาะแทน\n"
+    "4. **กฎเหล็กความแม่นยำ (Zero-Guessing):** รักษาข้อเท็จจริง ตัวเลข วันที่ จำนวนเงิน เปอร์เซ็นต์ ชื่อบุคคล ชื่อหน่วยงาน และมติที่ประชุมให้ตรงตามต้นฉบับทุกประการ "
+    "**หากประโยคหรือข้อมูลส่วนใดฟังไม่ชัด คลุมเครือ หรือไม่แน่ใจ 100% ให้ข้ามไปเลย ห้ามเดา ห้ามแต่งเติม และห้ามใส่ข้อความคาดเดาลงมาเด็ดขาด**"
 )
 
 DETAIL_LEVEL_GUIDES: dict[str, str] = {
@@ -227,15 +229,12 @@ ASSIST_PROMPTS: dict[str, str] = {
 
 
 FREEFORM_DEEP_CONTEXT_RULES = (
-    "โหมดสรุปอิสระละเอียดตามบริบทจริง (Context-Driven Deep Summary — ไม่มีเทมเพลตบังคับ):\n"
-    "1. วิเคราะห์เนื้อหาที่พูดคุยหรือระบุอยู่จริงในต้นฉบับ แล้วออกแบบหัวข้อหลัก (<h1>, <h2>, <h3>) ให้สอดคล้องกับเรื่องจริงที่เกิดขึ้น\n"
-    "2. ห้ามยัดเยียดหัวข้อสำเร็จรูปที่ไม่เกี่ยวข้องกับต้นฉบับ (เช่น ห้ามสร้างหัวข้อ 'วัตถุประสงค์', 'ข้อจำกัด', 'เอกสารแนบ' "
-    "หรือข้อความตัวอย่างแบบฟอร์มหากต้นฉบับไม่ได้กล่าวถึง)\n"
-    "3. อธิบายสาระสำคัญอย่างละเอียดครบถ้วน มีบริบท เหตุผล ตัวเลข วันที่ จำนวนเงิน ข้อตกลง มติ ประเด็นจากแต่ละฝ่าย/ผู้พูด "
-    "คำถามที่ยังเปิดอยู่ และแนวทางดำเนินการขั้นต่อไป โดยใช้ย่อหน้าประกอบกับ bullet points ที่มีคำนำหน้าตัวหนา\n"
-    "4. สร้างตาราง (Markdown/HTML Table) เฉพาะเมื่อต้นฉบับมีข้อมูลเชิงตัวเลข การเปรียบเทียบ หรือรายการงาน (Action Items) จริงเท่านั้น\n"
-    "5. เขียนภาษาไทยให้คมชัด ลื่นไหล เป็นธรรมชาติเหมือนนักวิเคราะห์หรือเลขานุการอาวุโสสรุปด้วยตนเอง "
-    "ห้ามเขียนคำขอโทษ (เช่น 'ขออภัยในความสับสน', 'คลิปวิดีโอที่ให้มา') ห้ามมีตัวอักษรภาษาจีน (CJK) และห้ามแต่งข้อเท็จจริงเพิ่ม"
+    "โหมดสรุปอิสระละเอียดตามบริบทจริง (Context-Driven Multi-Page Deep Summary — ไม่จำกัดเพียง 1 หน้า A4):\n"
+    "1. วิเคราะห์เนื้อหาที่พูดคุยหรือระบุอยู่จริงในต้นฉบับ แล้วออกแบบหัวข้อหลัก (<h1>, <h2>, <h3>) ให้สอดคล้องกับเรื่องจริงที่เกิดขึ้น **ไม่ต้องบีบให้จบใน 1 หน้า A4** — หากต้นฉบับยาวหรือมีหลายประเด็น จงเขียนให้ละเอียดครบถ้วน 2–8+ หน้า A4 ได้ตามธรรมชาติ\n"
+    "2. ห้ามยัดเยียดหัวข้อสำเร็จรูปที่ไม่เกี่ยวข้องกับต้นฉบับ และ**หากข้อมูลส่วนใดไม่แน่ใจหรือฟังไม่ชัด ให้ข้ามไปเลย ไม่ต้องใส่มา**\n"
+    "3. จัดรูปแบบให้อ่านง่ายเหมือนคนทำงานมืออาชีพสรุปจริง: แบ่งย่อหน้าเว้นบรรทัดชัดเจน คั่นส่วนสำคัญด้วย <hr> ใช้ <strong>ตัวหนา</strong> เน้นคำหลัก/ประเด็นหลัก ใช้ <u>ขีดเส้นใต้</u> เน้นกำหนดส่ง/มติ/ข้อผูกพันสำคัญ และใช้ <mark>ไฮไลต์</mark> เน้นตัวเลขหรือจุดชี้ขาดที่สำคัญที่สุด (พอเหมาะ 2–6 จุดต่อหน้า ไม่ไฮไลต์ทั้งย่อหน้า)\n"
+    "4. สร้างตาราง (HTML Table) เฉพาะเมื่อต้นฉบับมีข้อมูลเชิงตัวเลข การเปรียบเทียบ หรือรายการงาน (Action Items) จริงเท่านั้น\n"
+    "5. เขียนภาษาไทยให้คมชัด ลื่นไหล เป็นธรรมชาติ ห้ามเขียนคำขอโทษ ห้ามมีตัวอักษรภาษาจีน (CJK) และห้ามแต่งข้อเท็จจริงเพิ่ม"
 )
 
 GROQ_API_BASE = "https://api.groq.com/openai/v1"
@@ -373,12 +372,16 @@ async def call_ai_chat(
     # Direct Groq Cloud routing when ai_provider == "groq" and groq_api_key is configured
     if cfg.get("ai_provider") == "groq" and cfg.get("groq_api_key"):
         groq_model = (model or cfg.get("groq_llm_model") or "openai/gpt-oss-120b").strip()
-        if groq_model.lower() in ("qwen2.5:7b", "qwen2.5-7b", "qwen2.5:1.5b"):
-            groq_model = cfg.get("groq_llm_model") or "openai/gpt-oss-120b"
+        if groq_model.lower().startswith("groq/"):
+            groq_model = groq_model[5:].strip()
+        if groq_model.lower() in ("qwen2.5:7b", "qwen2.5-7b", "qwen2.5:1.5b", ""):
+            groq_model = (cfg.get("groq_llm_model") or "openai/gpt-oss-120b").strip()
+            if groq_model.lower().startswith("groq/"):
+                groq_model = groq_model[5:].strip()
         groq_headers = _auth_headers(cfg["groq_api_key"])
-        # Try primary Groq model, then alternate Groq model buckets on 429 rate-limit before falling back to Colab GPU
+        # Try primary Groq model, then alternate Groq model buckets on 429/404/5xx before falling back to Colab GPU
         groq_candidates = [groq_model]
-        for alt in ("qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+        for alt in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
             if alt not in groq_candidates:
                 groq_candidates.append(alt)
         for gm in groq_candidates:
@@ -390,12 +393,17 @@ async def call_ai_chat(
                     "latency_ms": latency_ms,
                 }
             except httpx.HTTPStatusError as h_exc:
-                if h_exc.response is not None and h_exc.response.status_code == 429:
-                    await asyncio.sleep(1.2)
+                code = h_exc.response.status_code if h_exc.response is not None else 0
+                if code == 401:
+                    break
+                if code == 429:
+                    await asyncio.sleep(1.5)
+                    continue
+                if code in (400, 404, 500, 502, 503, 504):
                     continue
                 break
             except Exception:
-                break
+                continue
         # Automatically fall back to ai.nutthawut.dev (Colab GPU qwen2.5:7b) if all Groq buckets hit 429/error!
         if target_model.lower().startswith(("openai/", "qwen/", "llama-3.", "groq/")):
             target_model = cfg.get("gateway_model") or "qwen2.5:7b"
@@ -444,9 +452,10 @@ PPG_CONTEXT_MEETING_RULES = (
     "     <div class=\"corp-chart\" data-chart='{\"type\":\"hbar\",\"title\":\"ชื่อกราฟภาษาไทย\",\"unit\":\"หน่วย เช่น ลบ./เดือน หรือ %\",\"items\":[{\"label\":\"รายการ 1\",\"value\":2.4},{\"label\":\"รายการ 2\",\"value\":2.04}]}'></div>\n"
     "     (ใช้ type \"hbar\" สำหรับเปรียบเทียบแนวนอนชื่อยาว หรือ \"bar\" สำหรับกราฟแท่งแนวตั้ง — ใส่เฉพาะตัวเลขจริงจากต้นฉบับเท่านั้น ห้ามเมคตัวเลข)\n"
     "   - **ตารางเปรียบเทียบ / Action Items:** ใช้ <table class=\"corp-table\"><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table> สำหรับเปรียบเทียบทางเลือก สเปก ข้อดี/ข้อเสีย หรือตารางแผนงาน (ลำดับ | ประเด็น / งานที่ต้องดำเนินการ | ผู้รับผิดชอบ | กำหนดเวลา | สถานะ)\n"
-    "3. **ความละเอียดและรองรับรายงานหลายหน้า A4 (Multi-Page Exhaustive Report):**\n"
-    "   - **ไม่ต้องบีบเนื้อหาให้จบใน 1 หน้า A4** — หากต้นฉบับหรือการประชุมมีรายละเอียดมาก จงเขียนรายงานฉบับสมบูรณ์แบบ **หลายหน้า (2–6+ หน้า A4)** แยกหัวข้อ (<h2>1. ...</h2>, <h2>2. ...</h2>, ...) ตามลำดับและบริบทจริงที่พูดคุยอย่างละเอียดครบถ้วน\n"
-    "   - เขียนเป็นย่อหน้าภาษาไทยที่ลื่นไหล เป็นธรรมชาติเหมือนนักวิเคราะห์/เลขานุการมืออาชีพเขียนส่งผู้บริหาร เชื่อมโยงเหตุและผลชัดเจน สลับกับข้อย่อยมีคำนำตัวหนา (เช่น <strong>ประเด็นปัญหา:</strong>, <strong>ข้อสรุป:</strong>) เก็บตัวเลข ชื่อคน หน่วยงาน และเงื่อนไขครบถ้วน\n"
+    "3. **ความละเอียดและรองรับรายงานหลายหน้า A4 (Multi-Page Exhaustive Report — ไม่ยึดติด 1 หน้า):**\n"
+    "   - **ห้ามบีบเนื้อหาให้จบใน 1 หน้า A4 เด็ดขาด** — หากต้นฉบับหรือการประชุมมีรายละเอียดมาก จงเขียนรายงานฉบับสมบูรณ์แบบ **หลายหน้า (2–8+ หน้า A4)** แยกหัวข้อ (<h2>1. ...</h2>, <h2>2. ...</h2>, ...) ตามลำดับและบริบทจริงที่พูดคุยอย่างละเอียดครบถ้วน\n"
+    "   - **การจัดรูปแบบให้อ่านง่ายเหมือนคนสรุปจริง:** เว้นระยะย่อหน้าให้สบายตา ใช้เส้นคั่น <hr> แบ่งช่วงหัวข้อหลักใหญ่ ใช้ <strong>ตัวหนา</strong> เน้นคำหลักและชื่อผู้รับผิดชอบ ใช้ <u>ขีดเส้นใต้</u> เน้นมติที่ประชุม/กำหนดเวลาสำคัญ และใช้ <mark>ไฮไลต์สีเหลืองอ่อน</mark> (หรือ <mark class=\"hl-green\">ไฮไลต์เขียว</mark> สำหรับผลลัพธ์เชิงบวก) เน้นตัวเลขและข้อสรุปชี้ขาดอย่างมีระดับ (2–5 จุดต่อหน้า ไม่ไฮไลต์ทั้งประโยคยาว)\n"
+    "   - **กฎความแม่นยำเด็ดขาด:** ตรงไหนที่ไม่แน่ใจ ฟังไม่ชัด หรือต้นฉบับไม่ได้ระบุชัดเจน **ไม่ต้องใส่มาเลย** ห้ามเดา ห้ามแต่งเติม และห้ามเขียน '[ไม่ชัดเจน]' รกเอกสาร\n"
     "   - ห้ามใช้อีโมจิ ห้ามใช้สำนวนแชทบอท (ไม่ต้องสร้างหัวกระดาษโลโก้หรือบล็อกลายเซ็นเอง ระบบจะประกอบหัวกระดาษ PPG และบล็อกลงนามให้อัตโนมัติ)\n"
     "4. ส่งคืนเป็น HTML สะอาดเท่านั้น (ไม่ใส่ <html>, <head>, <body> และไม่ใส่ ```html)"
 )
@@ -571,14 +580,14 @@ def render_embedded_charts_to_svg(html_str: str) -> str:
 async def fetch_verified_web_enrichment(
     title: str,
     text: str,
-    max_sources: int = 4,
+    max_sources: int = 5,
 ) -> list[dict[str, str]]:
-    """Fetch verified background/technical references from Wikipedia (TH) & DuckDuckGo for confident enrichment."""
-    raw_seed = f"{title or ''}\n{(text or '')[:1800]}".strip()
+    """Multi-source verified research engine: Wikipedia (TH + EN REST Summaries) + DuckDuckGo Instant/Web."""
+    raw_seed = f"{title or ''}\n{(text or '')[:2400]}".strip()
     if not raw_seed:
         return []
 
-    # Ask LLM to extract 2 concise, high-signal Thai/technical search queries (fast, low tokens)
+    # Ask LLM to extract up to 3 high-signal factual/technical search queries (Thai + English terms)
     queries: list[str] = []
     try:
         q_res = await call_ai_chat(
@@ -586,21 +595,21 @@ async def fetch_verified_web_enrichment(
                 {
                     "role": "system",
                     "content": (
-                        "สกัดคำค้นหาสั้นๆ 1–2 คำค้น (บรรทัดละ 1 คำค้น ไม่มีเลขข้อ ไม่มีเครื่องหมายคำพูด) "
-                        "สำหรับค้นหาข้อมูลทางวิชาการ มาตรฐาน หรือบริบทองค์กรที่เกี่ยวข้องกับเนื้อหานี้จากอินเทอร์เน็ต "
-                        "เฉพาะหัวข้อที่ชัดเจนและเป็นข้อเท็จจริง"
+                        "สกัดคำค้นหาสั้นๆ คมชัด 2–3 คำค้น (บรรทัดละ 1 คำค้น ไม่มีเลขข้อ ไม่มีเครื่องหมายคำพูด) "
+                        "สำหรับค้นหาข้อมูลอ้างอิงทางวิชาการ มาตรฐานอุตสาหกรรม กฎหมาย หรือศัพท์เทคนิคที่ปรากฏในเนื้อหานี้จากอินเทอร์เน็ต "
+                        "ให้เลือกเฉพาะคำสำคัญ/มาตรฐาน/ตัวย่อที่ชัดเจนจริง (ใส่ได้ทั้งภาษาไทยและภาษาอังกฤษถ้าเป็นศัพท์เทคนิค เช่น T-VER, ISO 14064, Palm Kernel Shell)"
                     ),
                 },
-                {"role": "user", "content": raw_seed[:1600]},
+                {"role": "user", "content": raw_seed[:2200]},
             ],
-            temperature=0.1,
-            max_tokens=80,
+            temperature=0.05,
+            max_tokens=120,
         )
         for ln in (q_res.get("content") or "").splitlines():
-            q = re.sub(r"^[\d\.\-\*\s\"']+", "", ln).strip().strip("\"'")
-            if 4 <= len(q) <= 80 and q not in queries:
+            q = re.sub(r"^[\d\.\-\*\•\s\"']+", "", ln).strip().strip("\"'")
+            if 3 <= len(q) <= 85 and q not in queries:
                 queries.append(q)
-            if len(queries) >= 2:
+            if len(queries) >= 3:
                 break
     except Exception:
         pass
@@ -614,71 +623,159 @@ async def fetch_verified_web_enrichment(
         return []
 
     sources: list[dict[str, str]] = []
-    seen_titles: set[str] = set()
-    headers = {"User-Agent": "SarupAI/3.8 (+https://sarup.nutthawut.dev)"}
+    seen_keys: set[str] = set()
+    wiki_headers = {"User-Agent": "SarupAI/4.1 (https://sarup.nutthawut.dev; contact@nutthawut.dev)"}
+    web_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
 
-    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
-        # 1. Thai Wikipedia API (high-confidence factual encyclopedia)
-        for q in queries[:2]:
+    seed_lower = raw_seed.lower()
+
+    def _add_source(source_label: str, item_title: str, snippet: str, url: str = "", query_hint: str = "") -> None:
+        t = html_lib.unescape(re.sub(r"<[^>]+>", "", item_title or "")).strip()
+        s = html_lib.unescape(re.sub(r"<[^>]+>", "", snippet or "")).strip()
+        s = re.sub(r"\s+", " ", s)
+        key = re.sub(r"\s+", " ", t.lower())
+        if not t or len(s) < 30 or key in seen_keys or len(sources) >= max_sources:
+            return
+        # Relevance guard: require at least one meaningful token from query_hint or seed to match title+snippet
+        hay = f"{t} {s}".lower()
+        q_tokens = [tok for tok in re.findall(r"[a-z0-9ก-๛]{3,}", (query_hint or "").lower()) if tok not in ("the", "and", "for", "การ", "ความ", "ของ", "และ")]
+        if q_tokens and not any(tok in hay for tok in q_tokens):
+            return
+        # Extra guard: title must not be a completely unrelated topic (e.g. "Ver sacrum" from "T-VER")
+        if query_hint and re.search(r"[a-z]{2,}", query_hint.lower()):
+            exact_acronyms = re.findall(r"\b[a-z0-9]{2,}-[a-z0-9]{2,}\b|\biso\s*\d+\b", query_hint.lower())
+            if exact_acronyms and not any(ac in hay for ac in exact_acronyms) and not any(w in seed_lower for w in re.findall(r"[a-z]{4,}", t.lower())):
+                return
+        seen_keys.add(key)
+        sources.append(
+            {
+                "source": source_label,
+                "title": t[:150],
+                "snippet": s[:520],
+                "url": (url or "").strip()[:300],
+            }
+        )
+
+    def _unwrap_ddg_url(raw_href: str) -> str:
+        href = html_lib.unescape((raw_href or "").strip())
+        if "uddg=" in href:
             try:
-                resp = await client.get(
-                    "https://th.wikipedia.org/w/api.php",
-                    params={
-                        "action": "query",
-                        "list": "search",
-                        "srsearch": q,
-                        "srlimit": 2,
-                        "format": "json",
-                        "utf8": 1,
-                    },
-                )
-                if resp.status_code == 200:
-                    hits = ((resp.json() or {}).get("query") or {}).get("search") or []
-                    for h in hits:
-                        t = str(h.get("title") or "").strip()
-                        snip = re.sub(r"<[^>]+>", "", str(h.get("snippet") or "")).strip()
-                        if t and snip and t not in seen_titles:
-                            seen_titles.add(t)
-                            sources.append(
-                                {
-                                    "source": "Wikipedia (TH)",
-                                    "title": t,
-                                    "snippet": html_lib.unescape(snip)[:360],
-                                    "url": f"https://th.wikipedia.org/wiki/{t.replace(' ', '_')}",
-                                }
-                            )
+                qs = parse_qs(urlparse(href).query)
+                if qs.get("uddg"):
+                    return unquote(qs["uddg"][0])
             except Exception:
                 pass
+        if href.startswith("//"):
+            return "https:" + href
+        return href if href.startswith("http") else ""
 
-        # 2. DuckDuckGo HTML lightweight search (verified public snippets)
-        if len(sources) < max_sources:
-            try:
-                resp = await client.post(
-                    "https://html.duckduckgo.com/html/",
-                    data={"q": queries[0], "kl": "th-th"},
-                )
-                if resp.status_code == 200:
-                    html_txt = resp.text
-                    blocks = re.findall(
-                        r'class="result__a"[^>]*>(.*?)</a>.*?class="result__snippet"[^>]*>(.*?)</a>',
-                        html_txt,
-                        re.DOTALL | re.IGNORECASE,
+    async def _search_wikipedia(client: httpx.AsyncClient, lang: str, q: str) -> None:
+        label = "Wikipedia (TH)" if lang == "th" else "Wikipedia (EN)"
+        try:
+            resp = await client.get(
+                f"https://{lang}.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": q,
+                    "srlimit": 2,
+                    "format": "json",
+                    "utf8": 1,
+                },
+                headers=wiki_headers,
+            )
+            if resp.status_code != 200:
+                return
+            hits = ((resp.json() or {}).get("query") or {}).get("search") or []
+            for h in hits[:2]:
+                page_title = str(h.get("title") or "").strip()
+                if not page_title:
+                    continue
+                # Fetch rich authoritative summary from Wikipedia REST API
+                extract = ""
+                page_url = f"https://{lang}.wikipedia.org/wiki/{quote(page_title.replace(' ', '_'))}"
+                try:
+                    sum_resp = await client.get(
+                        f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{quote(page_title.replace(' ', '_'))}",
+                        headers=wiki_headers,
                     )
-                    for raw_t, raw_s in blocks[:3]:
-                        t = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_t)).strip()
-                        s = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_s)).strip()
-                        if t and s and t not in seen_titles and len(sources) < max_sources:
-                            seen_titles.add(t)
-                            sources.append(
-                                {
-                                    "source": "Web Search",
-                                    "title": t[:140],
-                                    "snippet": s[:360],
-                                    "url": "",
-                                }
-                            )
-            except Exception:
-                pass
+                    if sum_resp.status_code == 200:
+                        sdata = sum_resp.json() or {}
+                        extract = str(sdata.get("extract") or "").strip()
+                        page_url = (
+                            ((sdata.get("content_urls") or {}).get("desktop") or {}).get("page")
+                            or page_url
+                        )
+                except Exception:
+                    pass
+                snippet = extract or str(h.get("snippet") or "")
+                _add_source(label, page_title, snippet, page_url, query_hint=q)
+        except Exception:
+            pass
+
+    async with httpx.AsyncClient(timeout=8.5, follow_redirects=True) as client:
+        # 1. Parallel Thai + English Wikipedia REST Summary lookups (highest factual confidence)
+        wiki_tasks = []
+        for q in queries[:3]:
+            wiki_tasks.append(_search_wikipedia(client, "th", q))
+            # Also query EN Wikipedia if query contains Latin/technical acronyms or as backup
+            if re.search(r"[A-Za-z]{2,}", q):
+                wiki_tasks.append(_search_wikipedia(client, "en", q))
+        if wiki_tasks:
+            await asyncio.gather(*wiki_tasks, return_exceptions=True)
+
+        # 2. DuckDuckGo Instant Answer API (fast structured factual definitions)
+        if len(sources) < max_sources:
+            for q in queries[:2]:
+                if len(sources) >= max_sources:
+                    break
+                try:
+                    r = await client.get(
+                        "https://api.duckduckgo.com/",
+                        params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
+                        headers=web_headers,
+                    )
+                    if r.status_code == 200:
+                        d = r.json() or {}
+                        abs_txt = str(d.get("AbstractText") or "").strip()
+                        abs_src = str(d.get("AbstractSource") or "DuckDuckGo").strip()
+                        abs_url = str(d.get("AbstractURL") or "").strip()
+                        heading = str(d.get("Heading") or q).strip()
+                        if abs_txt:
+                            _add_source(f"Verified ({abs_src})", heading, abs_txt, abs_url, query_hint=q)
+                except Exception:
+                    pass
+
+        # 3. DuckDuckGo HTML Web Search with unwrapped real URLs
+        if len(sources) < max_sources:
+            for q in queries[:2]:
+                if len(sources) >= max_sources:
+                    break
+                try:
+                    resp = await client.post(
+                        "https://html.duckduckgo.com/html/",
+                        data={"q": q, "kl": "th-th"},
+                        headers=web_headers,
+                    )
+                    if resp.status_code == 200:
+                        html_txt = resp.text
+                        blocks = re.findall(
+                            r'<a[^>]*class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?class="result__snippet"[^>]*>(.*?)</(?:a|div)>',
+                            html_txt,
+                            re.DOTALL | re.IGNORECASE,
+                        )
+                        for raw_href, raw_t, raw_s in blocks[:3]:
+                            real_url = _unwrap_ddg_url(raw_href)
+                            domain = urlparse(real_url).netloc.replace("www.", "") if real_url else "Web"
+                            _add_source(f"Web ({domain})", raw_t, raw_s, real_url, query_hint=q)
+                except Exception:
+                    pass
 
     return sources[:max_sources]
 
@@ -738,15 +835,15 @@ def build_summary_system_prompt(
 
     if web_sources:
         ref_lines = [
-            f"- [{s['source']}] {s['title']}: {s['snippet']}"
+            f"- [{s['source']}] {s['title']}" + (f" ({s['url']})" if s.get("url") else "") + f": {s['snippet']}"
             for s in web_sources
         ]
         sections.append(
             "ข้อมูลอ้างอิงเพิ่มเติมที่ค้นพบจากอินเทอร์เน็ต (เปิดโหมดเสริมข้อมูลอ้างอิง):\n"
             "หลักการใช้ข้อมูลอ้างอิงนี้:\n"
-            "1. ใช้เสริมคำอธิบายศัพท์เทคนิค มาตรฐาน หรือบริบทประกอบ **เฉพาะส่วนที่มั่นใจว่าตรงกับประเด็นในต้นฉบับจริงเท่านั้น**\n"
+            "1. ใช้เสริมคำอธิบายศัพท์เทคนิค มาตรฐาน กฎหมาย หรือบริบทประกอบ **เฉพาะส่วนที่มั่นใจ 100% ว่าตรงกับประเด็นในต้นฉบับจริงเท่านั้น** หากไม่ตรงหรือไม่แน่ใจ ห้ามนำมาใส่เด็ดขาด\n"
             "2. ห้ามแต่งเติมข้อเท็จจริงหรือมติการประชุมที่ไม่ได้พูดจริง\n"
-            "3. ให้สรุปข้อมูลอ้างอิงที่นำมาเสริมไว้ในกล่อง <div class=\"corp-web-ref\"><strong>ข้อมูลอ้างอิงเพิ่มเติมจากแหล่งภายนอก (Verified Reference)</strong><ul>...</ul></div> ท้ายเอกสารพร้อมระบุชื่อแหล่งอ้างอิงให้ชัดเจน\n\n"
+            "3. ให้สรุปเฉพาะข้อมูลอ้างอิงที่เลือกนำมาใช้ไว้ในกล่อง <div class=\"corp-web-ref\"><strong>ข้อมูลอ้างอิงเพิ่มเติมจากแหล่งภายนอก (Verified Reference)</strong><ul>...</ul></div> ท้ายเอกสาร พร้อมระบุชื่อแหล่งอ้างอิงและลิงก์ (ถ้ามี)\n\n"
             + "\n".join(ref_lines)
         )
 
@@ -917,11 +1014,11 @@ async def smart_summarize_text(
     model_used = model or ""
 
     chunk_sys = (
-        "คุณคือผู้ช่วยสกัดข้อเท็จจริงจากบันทึกการประชุม/เอกสารยาว จงสกัดเฉพาะข้อเท็จจริงที่มีอยู่จริงในข้อความส่วนนี้ "
+        "คุณคือผู้ช่วยสกัดข้อเท็จจริงจากบันทึกการประชุม/เอกสารยาว จงสกัดเฉพาะข้อเท็จจริงที่มีอยู่จริงและชัดเจนในข้อความส่วนนี้เท่านั้น "
         "ได้แก่ หัวข้อที่หารือ ตัวเลข วันที่ จำนวนเงิน ชื่อบุคคล/หน่วยงาน ปัญหา/ข้อจำกัด มติที่ประชุม และงานที่ต้องทำ (Action Items) "
-        "ตอบเป็นรายการ bullet ภาษาไทยที่กระชับ ชัดเจน ตรงตามต้นฉบับ\n"
-        "ข้อห้ามเด็ดขาด: ห้ามแต่งข้อมูลเพิ่ม ห้ามเขียนคำขอโทษ (เช่น 'ขออภัยในความสับสน') "
-        "ห้ามมีตัวอักษรภาษาจีน (CJK) หากช่วงใดเป็นเสียงรบกวนหรือคำซ้ำที่จับใจความไม่ได้ให้ข้ามไปทันที"
+        "ตอบเป็นรายการ bullet ภาษาไทยที่ชัดเจน ตรงตามต้นฉบับ\n"
+        "ข้อห้ามเด็ดขาด: ห้ามเดา ห้ามแต่งข้อมูลเพิ่ม **ส่วนใดที่ฟังไม่ชัด คลุมเครือ หรือไม่แน่ใจให้ข้ามไปเลย ไม่ต้องใส่มา** "
+        "ห้ามเขียนคำขอโทษ (เช่น 'ขออภัยในความสับสน') ห้ามมีตัวอักษรภาษาจีน (CJK)"
     )
     for idx, ch in enumerate(chunks, start=1):
         if idx > 1:
@@ -1780,6 +1877,7 @@ class _HtmlToDocxBuilder(HTMLParser):
         self.in_sign_dual = False
         self.in_sign_dual_col = False
         self.current_sign_col: list[str] = []
+        self.highlight: Optional[Any] = None
 
     def _active_div_classes(self) -> set[str]:
         classes: set[str] = set()
@@ -1897,6 +1995,13 @@ class _HtmlToDocxBuilder(HTMLParser):
             self.italic = True
         elif t == "u":
             self.underline = True
+        elif t == "mark":
+            if "hl-green" in cls_tokens:
+                self.highlight = WD_COLOR_INDEX.BRIGHT_GREEN
+            elif "hl-blue" in cls_tokens:
+                self.highlight = WD_COLOR_INDEX.TURQUOISE
+            else:
+                self.highlight = WD_COLOR_INDEX.YELLOW
         elif t == "ul":
             self.list_stack.append("ul")
         elif t == "ol":
@@ -1993,6 +2098,8 @@ class _HtmlToDocxBuilder(HTMLParser):
             self.italic = False
         elif t == "u":
             self.underline = False
+        elif t == "mark":
+            self.highlight = None
         elif t in ("ul", "ol"):
             if self.list_stack:
                 self.list_stack.pop()
@@ -2064,6 +2171,8 @@ class _HtmlToDocxBuilder(HTMLParser):
         run.bold = self.bold
         run.italic = self.italic
         run.underline = self.underline
+        if self.highlight is not None:
+            run.font.highlight_color = self.highlight
         run.font.name = "Prompt"
 
 

@@ -371,6 +371,33 @@ def transcribe_audio_file(
                 pass
 
 
+def _probe_audio_duration(path: str) -> float:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode == 0:
+            val = float((proc.stdout or b"").decode("utf-8", errors="ignore").strip() or 0.0)
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return 0.0
+
+
 async def transcribe_via_groq_direct(
     in_path: str,
     filename: str,
@@ -385,14 +412,17 @@ async def transcribe_via_groq_direct(
     safe_jid = re.sub(r"[^a-zA-Z0-9_-]", "", job_id or uuid.uuid4().hex[:10])[:40]
     chunk_dir = Path(tempfile.gettempdir()) / f"sarup_groq_{safe_jid}_{uuid.uuid4().hex[:6]}"
     chunk_dir.mkdir(parents=True, exist_ok=True)
-    chunk_pattern = str(chunk_dir / f"chunk_{safe_jid}_%03d.mp3")
+    studio_mp3 = chunk_dir / f"studio_{safe_jid}.mp3"
     t0 = time.perf_counter()
+
+    CHUNK_STEP_SEC = 420.0   # 7-minute core step
+    CHUNK_OVERLAP_SEC = 4.0  # 4-second overlap prevents slicing words at boundaries
 
     try:
         if progress_cb:
-            progress_cb("[8%] กำลังกรองเสียงรบกวน (Denoise + Dynamic Normalize) และแบ่งไฟล์เสียง 8 นาที MP3 96k...")
+            progress_cb("[8%] กำลังกรองเสียงรบกวนระดับ Studio (FFT Denoise + Dynamic Vocal Normalize)...")
 
-        def _run_ffmpeg_split(audio_filter: str) -> subprocess.CompletedProcess[bytes]:
+        def _encode_studio_mp3(audio_filter: str) -> subprocess.CompletedProcess[bytes]:
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -407,52 +437,91 @@ async def transcribe_via_groq_direct(
                 "1",
                 "-b:a",
                 "96k",
-                "-f",
-                "segment",
-                "-segment_time",
-                "480",
-                chunk_pattern,
+                str(studio_mp3),
             ]
             return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600, check=False)
 
         # Studio-grade speech enhancement: FFT denoiser + dynamic vocal normalizer + EBU R128 loudness
         studio_filter = "highpass=f=85,lowpass=f=7800,afftdn=nf=-25,dynaudnorm=f=150:g=15:p=0.9,loudnorm=I=-16:TP=-1.5:LRA=11"
-        proc = await asyncio.to_thread(_run_ffmpeg_split, studio_filter)
-        if proc.returncode != 0:
+        proc = await asyncio.to_thread(_encode_studio_mp3, studio_filter)
+        if proc.returncode != 0 or not studio_mp3.exists():
             fallback_filter = "highpass=f=85,lowpass=f=7800,loudnorm=I=-16:TP=-1.5:LRA=11"
-            proc = await asyncio.to_thread(_run_ffmpeg_split, fallback_filter)
-        if proc.returncode != 0:
+            proc = await asyncio.to_thread(_encode_studio_mp3, fallback_filter)
+        if proc.returncode != 0 or not studio_mp3.exists():
             err_tail = (proc.stderr or b"").decode("utf-8", errors="replace")[-300:]
-            raise RuntimeError(f"ffmpeg split failed: {err_tail.strip()}")
+            raise RuntimeError(f"ffmpeg studio preprocess failed: {err_tail.strip()}")
 
-        chunk_files = sorted(chunk_dir.glob(f"chunk_{safe_jid}_*.mp3"))
-        if not chunk_files:
-            raise RuntimeError("ไม่พบไฟล์เสียงหลังแบ่งไฟล์ด้วย ffmpeg")
+        audio_dur = await asyncio.to_thread(_probe_audio_duration, str(studio_mp3))
+        chunk_specs: list[tuple[int, float, Path]] = []
 
-        total_chunks = len(chunk_files)
+        if audio_dur <= 0 or audio_dur <= (CHUNK_STEP_SEC + 15.0):
+            chunk_specs.append((0, 0.0, studio_mp3))
+        else:
+            if progress_cb:
+                progress_cb("[12%] กำลังแบ่งไฟล์เสียงแบบซ้อนเหลื่อม 4 วินาที (Overlap Chunking) ป้องกันคำขาดกลางประโยค...")
+
+            def _slice_overlap_chunks() -> list[tuple[int, float, Path]]:
+                specs: list[tuple[int, float, Path]] = []
+                idx = 0
+                start_s = 0.0
+                while start_s < audio_dur:
+                    cpath = chunk_dir / f"chunk_{safe_jid}_{idx:03d}.mp3"
+                    win_len = CHUNK_STEP_SEC + CHUNK_OVERLAP_SEC
+                    cmd = [
+                        "ffmpeg",
+                        "-y",
+                        "-ss",
+                        f"{start_s:.2f}",
+                        "-t",
+                        f"{win_len:.2f}",
+                        "-i",
+                        str(studio_mp3),
+                        "-c",
+                        "copy",
+                        str(cpath),
+                    ]
+                    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False)
+                    if r.returncode == 0 and cpath.exists() and cpath.stat().st_size > 256:
+                        specs.append((idx, start_s, cpath))
+                    start_s += CHUNK_STEP_SEC
+                    idx += 1
+                return specs
+
+            chunk_specs = await asyncio.to_thread(_slice_overlap_chunks)
+            if not chunk_specs:
+                chunk_specs.append((0, 0.0, studio_mp3))
+
+        total_chunks = len(chunk_specs)
         sem = asyncio.Semaphore(3)
         completed = 0
         lang_val = (language or "").strip().lower()
         lang_arg = None if (not lang_val or lang_val == "auto") else lang_val[:8]
         headers = {"Authorization": f"Bearer {groq_api_key}"}
 
-        async def _send_chunk(idx: int, cpath: Path) -> tuple[int, dict[str, Any]]:
+        whisper_models = [groq_whisper_model]
+        alt_wm = "whisper-large-v3" if groq_whisper_model != "whisper-large-v3" else "whisper-large-v3-turbo"
+        whisper_models.append(alt_wm)
+
+        async def _send_chunk(idx: int, offset_sec: float, cpath: Path) -> tuple[int, float, dict[str, Any]]:
             nonlocal completed
             async with sem:
-                form_data: dict[str, Any] = {
-                    "model": groq_whisper_model,
-                    "response_format": "verbose_json",
-                    "temperature": "0",
-                }
-                if lang_arg:
-                    form_data["language"] = lang_arg
-                if lang_arg in ("th", None):
-                    form_data["prompt"] = THAI_CORPORATE_PROMPT
-
                 chunk_bytes = await asyncio.to_thread(cpath.read_bytes)
                 last_err = ""
                 body: Optional[dict[str, Any]] = None
+                used_wm = groq_whisper_model
                 for attempt in range(4):
+                    wm = whisper_models[0] if attempt < 2 else whisper_models[1]
+                    used_wm = wm
+                    form_data: dict[str, Any] = {
+                        "model": wm,
+                        "response_format": "verbose_json",
+                        "temperature": "0",
+                    }
+                    if lang_arg:
+                        form_data["language"] = lang_arg
+                    if lang_arg in ("th", None):
+                        form_data["prompt"] = THAI_CORPORATE_PROMPT
+
                     files = {"file": (cpath.name, chunk_bytes, "audio/mpeg")}
                     async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
                         resp = await client.post(
@@ -475,10 +544,10 @@ async def transcribe_via_groq_direct(
                 completed += 1
                 if progress_cb:
                     pct = min(96, max(15, int(15 + (completed / float(total_chunks)) * 80)))
-                    progress_cb(f"[{pct}%] Groq Whisper Studio Chunk {completed}/{total_chunks} ({groq_whisper_model})")
-                return idx, body
+                    progress_cb(f"[{pct}%] Groq Whisper Studio Chunk {completed}/{total_chunks} ({used_wm})")
+                return idx, offset_sec, body
 
-        results = await asyncio.gather(*(_send_chunk(i, p) for i, p in enumerate(chunk_files)))
+        results = await asyncio.gather(*(_send_chunk(i, off, p) for i, off, p in chunk_specs))
         results.sort(key=lambda x: x[0])
 
         segments: list[dict[str, Any]] = []
@@ -487,7 +556,7 @@ async def transcribe_via_groq_direct(
         cur_para_ts = ""
         last_end_sec = -10.0
         prev_clean = ""
-        total_dur = 0.0
+        total_dur = audio_dur
         detected_lang = lang_arg or "th"
 
         def _flush_para() -> None:
@@ -497,8 +566,7 @@ async def transcribe_via_groq_direct(
                 cur_para = []
                 cur_para_ts = ""
 
-        for idx, body in results:
-            offset = idx * 480.0
+        for idx, offset, body in results:
             c_dur = float(body.get("duration") or 0.0)
             total_dur = max(total_dur, offset + c_dur)
             if body.get("language"):
@@ -506,28 +574,32 @@ async def transcribe_via_groq_direct(
             segs = body.get("segments") or []
             if segs:
                 for seg in segs:
-                    # Drop silent/low-confidence hallucinations using Whisper telemetry
+                    # Drop silent/low-confidence/looping hallucinations using Whisper telemetry
                     no_speech = float(seg.get("no_speech_prob") or 0.0)
                     avg_lp = float(seg.get("avg_logprob") or 0.0)
-                    if no_speech > 0.78 or (avg_lp < -1.15 and no_speech > 0.45):
+                    comp_ratio = float(seg.get("compression_ratio") or 1.0)
+                    if no_speech > 0.72 or comp_ratio > 2.4 or (avg_lp < -1.10 and no_speech > 0.40):
+                        continue
+                    st = round(offset + float(seg.get("start") or 0.0), 2)
+                    en = round(offset + float(seg.get("end") or 0.0), 2)
+                    # Deduplicate overlapping boundary region from previous chunk
+                    if idx > 0 and st < (last_end_sec - 0.35):
                         continue
                     txt = _clean_segment_text(str(seg.get("text") or ""), prev_clean)
                     if not txt:
                         continue
                     prev_clean = txt
-                    st = round(offset + float(seg.get("start") or 0.0), 2)
-                    en = round(offset + float(seg.get("end") or 0.0), 2)
                     ts = _format_mm_ss(st)
                     segments.append({"start": st, "end": en, "timestamp": ts, "text": txt})
 
-                    # Natural paragraph grouping on speaker pauses > 2.5s or every 4 utterances
+                    # Natural paragraph grouping on speaker pauses >= 2.5s or every 4 utterances
                     if not cur_para:
                         cur_para_ts = ts
                     elif (st - last_end_sec) >= 2.5 or len(cur_para) >= 4:
                         _flush_para()
                         cur_para_ts = ts
                     cur_para.append(txt)
-                    last_end_sec = en
+                    last_end_sec = max(last_end_sec, en)
             else:
                 txt = _clean_segment_text(str(body.get("text") or ""), prev_clean)
                 if txt:
@@ -543,7 +615,7 @@ async def transcribe_via_groq_direct(
             "segments": segments,
             "language": detected_lang,
             "duration_sec": round(total_dur, 2),
-            "engine": "Groq Cloud LPU Studio (Denoise + 96k)",
+            "engine": "Groq Cloud LPU Studio (Denoise + Overlap 96k)",
             "model": groq_whisper_model,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
