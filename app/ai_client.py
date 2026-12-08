@@ -589,7 +589,7 @@ PPG_CONTEXT_MEETING_RULES = (
     "   - **ตารางเปรียบเทียบ / Action Items:** ใช้ <table class=\"corp-table\"><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table> สำหรับเปรียบเทียบทางเลือก สเปก ข้อดี/ข้อเสีย หรือตารางแผนงาน (ลำดับ | ประเด็น / งานที่ต้องดำเนินการ | ผู้รับผิดชอบ | กำหนดเวลา | สถานะ)\n"
     "3. **ความละเอียดและรองรับรายงานหลายหน้า A4 (Multi-Page Exhaustive Report — ไม่ยึดติด 1 หน้า):**\n"
     "   - **ห้ามบีบเนื้อหาให้จบใน 1 หน้า A4 เด็ดขาด** — หากต้นฉบับหรือการประชุมมีรายละเอียดมาก จงเขียนรายงานฉบับสมบูรณ์แบบ **หลายหน้า (2–8+ หน้า A4)** แยกหัวข้อ (<h2>1. ...</h2>, <h2>2. ...</h2>, ...) ตามลำดับและบริบทจริงที่พูดคุยอย่างละเอียดครบถ้วน\n"
-    "   - **การจัดรูปแบบให้อ่านง่ายเหมือนคนสรุปจริง:** เว้นระยะย่อหน้าให้สบายตา ใช้เส้นคั่น <hr> แบ่งช่วงหัวข้อหลักใหญ่ ใช้ <strong>ตัวหนา</strong> เน้นคำหลักและชื่อผู้รับผิดชอบ ใช้ <u>ขีดเส้นใต้</u> เน้นมติที่ประชุม/กำหนดเวลาสำคัญ และใช้ <mark>ไฮไลต์สีเหลืองอ่อน</mark> (หรือ <mark class=\"hl-green\">ไฮไลต์เขียว</mark> สำหรับผลลัพธ์เชิงบวก) เน้นตัวเลขและข้อสรุปชี้ขาดอย่างมีระดับ (2–5 จุดต่อหน้า ไม่ไฮไลต์ทั้งประโยคยาว)\n"
+    "   - **การจัดรูปแบบให้อ่านง่ายเหมือนคนสรุปจริง:** แบ่งหัวข้อหลัก <h2> และหัวข้อย่อย <h3> เป็นลำดับชั้นชัดเจน (ระบบจะใส่เลข 1., 1.1, 1.2, 2., 2.1 ให้อัตโนมัติ) เว้นระยะย่อหน้าให้สบายตา ใช้เส้นคั่น <hr> แบ่งช่วงหัวข้อหลักใหญ่ ใช้ <strong>ตัวหนา</strong> เน้นคำหลักและชื่อผู้รับผิดชอบ ใช้ <u>ขีดเส้นใต้</u> เน้นมติที่ประชุม/กำหนดเวลาสำคัญ และใช้ <mark>ไฮไลต์สีเหลืองอ่อน</mark> (หรือ <mark class=\"hl-green\">ไฮไลต์เขียว</mark> สำหรับผลลัพธ์เชิงบวก) เน้นตัวเลขและข้อสรุปชี้ขาดอย่างมีระดับ (2–5 จุดต่อหน้า ไม่ไฮไลต์ทั้งประโยคยาว) **ห้ามเขียนคำนำซ้ำๆ หน้าทุกข้อย่อยในรายการเดียวกัน** (เช่น ห้ามขึ้นต้นทุกข้อด้วย 'ประเด็นปัญหา:' หรือ 'Action Item:' ซ้ำกันทุกบรรทัด ให้เขียนใจความหรือหัวข้อย่อยเฉพาะของแต่ละข้อเลย)\n"
     "   - **กฎความแม่นยำ:** ห้ามเดา ห้ามแต่งเติม จุดสำคัญที่ไม่มั่นใจ (ชื่อ/ตัวเลข/กำหนดเวลา/ศัพท์เทคนิคที่ฟังไม่ชัด) ให้ครอบด้วย <span class=\"unsure\" title=\"เหตุผล\">...</span> "
     "และรวบรวมไว้ใน <div class=\"corp-review-box\"><strong>ประเด็นที่ควรตรวจสอบ (AI ไม่มั่นใจ)</strong><ul>...</ul></div> ก่อนตาราง Action Items/ท้ายเอกสาร "
     "(ถ้าไม่มีจุดไม่มั่นใจก็ไม่ต้องใส่กล่องนี้) ส่วนเสียงรบกวน/คำไร้ความหมายให้ตัดทิ้งได้\n"
@@ -1154,7 +1154,7 @@ _SECTION_WRITER_SYS = (
     "จงเรียบเรียงข้อเท็จจริงที่ให้มา (เป็นเพียงช่วงหนึ่งของการประชุมทั้งหมด) เป็นเนื้อหารายงาน HTML ที่ละเอียด ครบถ้วน อ่านลื่นไหลเหมือนคนเขียน\n"
     "ข้อกำหนด:\n"
     "1. แบ่งเป็นหัวข้อ <h2> ตามประเด็น/วาระที่พูดคุยจริง (ไม่ต้องใส่เลขลำดับ ระบบจะใส่ให้) หัวข้อย่อยใช้ <h3>\n"
-    "2. เขียนย่อหน้าอธิบายบริบท เหตุผล ความเห็นของแต่ละฝ่าย สลับกับ <ul><li> ที่มีคำนำตัวหนา เช่น <strong>ประเด็นปัญหา:</strong> <strong>ข้อสรุป:</strong>\n"
+    "2. เขียนย่อหน้าอธิบายบริบท เหตุผล ความเห็นของแต่ละฝ่าย สลับกับ <ul><li> หรือ <ol><li> ที่กระชับชัดเจน **ห้ามขึ้นต้นทุกข้อย่อยด้วยคำนำซ้ำๆ** (เช่น ห้ามเขียน 'ประเด็นปัญหา:' หรือ 'Action Item:' ซ้ำทุกข้อในรายการเดียวกัน ให้ขึ้นต้นด้วยใจความสำคัญของแต่ละข้อโดยตรง)\n"
     "3. เน้นอย่างมีระดับเหมือนคนสรุปจริง: <strong>ตัวหนา</strong>=คำหลัก/ชื่อผู้รับผิดชอบ, <u>ขีดเส้นใต้</u>=มติ/กำหนดเวลา, "
     "<mark>ไฮไลต์</mark>=ตัวเลข/ข้อสรุปชี้ขาด (1–3 จุดต่อหัวข้อ) คั่นหัวข้อใหญ่ด้วย <hr>\n"
     "4. หากมีตัวเลขเปรียบเทียบหลายรายการ ใช้ <table class=\"corp-table\"><thead>..</thead><tbody>..</tbody></table>\n"
@@ -1292,25 +1292,83 @@ def ensure_review_box(html_str: str) -> str:
     return f"{s}\n{box}"
 
 
+def _dedupe_repeated_list_prefixes(html_str: str) -> str:
+    """Strip redundant repeated lead-in labels inside a single <ul>/<ol> (e.g. 'ประเด็นปัญหา:' or 'Action Item:' on every item)."""
+    prefix_re = re.compile(
+        r"^(<li\b[^>]*>\s*)(?:<(?:strong|b)\b[^>]*>\s*([^<:：]{2,40})\s*[:：]\s*</(?:strong|b)>|([^<:：\n]{2,40})\s*[:：])\s*",
+        re.IGNORECASE,
+    )
+
+    def _clean_list(m: "re.Match[str]") -> str:
+        tag_open, body, tag_close = m.group(1), m.group(2), m.group(3)
+        li_matches = list(re.finditer(r"<li\b[^>]*>[\s\S]*?</li>", body, flags=re.IGNORECASE))
+        if len(li_matches) < 2:
+            return m.group(0)
+        counts: dict[str, int] = {}
+        for lm in li_matches:
+            pm = prefix_re.match(lm.group(0))
+            if pm:
+                lbl = re.sub(r"\s+", " ", (pm.group(2) or pm.group(3) or "").strip()).lower()
+                if lbl:
+                    counts[lbl] = counts.get(lbl, 0) + 1
+        repeated = {lbl for lbl, c in counts.items() if c >= 2}
+        if not repeated:
+            return m.group(0)
+
+        def _strip_li(lm: "re.Match[str]") -> str:
+            li_html = lm.group(0)
+            pm = prefix_re.match(li_html)
+            if pm:
+                lbl = re.sub(r"\s+", " ", (pm.group(2) or pm.group(3) or "").strip()).lower()
+                if lbl in repeated:
+                    return pm.group(1) + li_html[pm.end():]
+            return li_html
+
+        cleaned_body = re.sub(r"<li\b[^>]*>[\s\S]*?</li>", _strip_li, body, flags=re.IGNORECASE)
+        return f"{tag_open}{cleaned_body}{tag_close}"
+
+    return re.sub(r"(<(?:ul|ol)\b[^>]*>)([\s\S]*?)(</(?:ul|ol)>)", _clean_list, html_str or "", flags=re.IGNORECASE)
+
+
+def _renumber_h2_sections(html_str: str) -> str:
+    """Apply clean hierarchical numbering: H2 -> 1., 2., 3. and H3 -> 1.1, 1.2, 2.1, 2.2."""
+    h2_num = 0
+    h3_num = 0
+
+    def _repl(m: "re.Match[str]") -> str:
+        nonlocal h2_num, h3_num
+        level = m.group(1).lower()
+        open_tag = m.group(2)
+        inner = m.group(3)
+        # Strip old leading numbers (1., 1.1, ๑.) and stray 'ช่วงที่ N:' prefixes
+        cleaned = re.sub(r"^\s*(?:<(?:strong|b)[^>]*>\s*)?(?:\d+(?:\.\d+)*[\.\)]?|[๑-๙๐]+\.)\s*", "", inner, flags=re.IGNORECASE)
+        cleaned = re.sub(r"^\s*ช่วงที่\s*\d+\s*[:：\-–—]\s*", "", cleaned)
+        if level == "h2":
+            h2_num += 1
+            h3_num = 0
+            return f"{open_tag}{h2_num}. {cleaned}</h2>"
+        if h2_num == 0:
+            h2_num = 1
+        h3_num += 1
+        return f"{open_tag}{h2_num}.{h3_num} {cleaned}</h3>"
+
+    return re.sub(r"(<(h[23])\b[^>]*>)([\s\S]*?)</\2>", lambda m: _repl(type("M", (), {"group": lambda self, i: (m.group(0), m.group(2), m.group(1), m.group(3))[i]})()), html_str or "", flags=re.IGNORECASE)
+
+
+def polish_report_structure(html_str: str) -> str:
+    """Clean repeated bullet prefixes and enforce 1. / 1.1 hierarchical heading numbering."""
+    s = _dedupe_repeated_list_prefixes(html_str or "")
+    s = _renumber_h2_sections(s)
+    return s
+
+
 def _normalize_report_headings(content: str) -> str:
-    """Ensure HTML output and a consistent h2 section hierarchy (models sometimes emit markdown or only h3)."""
+    """Ensure HTML output and a consistent h2/h3 section hierarchy (1., 1.1, 1.2) without repeated bullet labels."""
     html_out = markdown_to_clean_html(content or "")
     if not re.search(r"<h2\b", html_out, re.IGNORECASE) and len(re.findall(r"<h3\b", html_out, re.IGNORECASE)) >= 2:
         html_out = re.sub(r"<(/?)h3\b", r"<\1h2", html_out, flags=re.IGNORECASE)
         html_out = re.sub(r"<(/?)h4\b", r"<\1h3", html_out, flags=re.IGNORECASE)
-    return ensure_review_box(html_out)
-
-
-def _renumber_h2_sections(html_str: str) -> str:
-    counter = 0
-
-    def _repl(m: "re.Match[str]") -> str:
-        nonlocal counter
-        counter += 1
-        inner = re.sub(r"^\s*(?:\d+(?:\.\d+)*[\.\)]?|[๑-๙๐]+\.)\s*", "", m.group(2))
-        return f"{m.group(1)}{counter}. {inner}</h2>"
-
-    return re.sub(r"(<h2\b[^>]*>)([\s\S]*?)</h2>", _repl, html_str, flags=re.IGNORECASE)
+    return polish_report_structure(ensure_review_box(html_out))
 
 
 def _group_by_token_budget(items: list[str], budget_tokens: int) -> list[list[str]]:
@@ -1527,7 +1585,7 @@ async def smart_summarize_text(
 
     body = "\n".join(s for s in sections_html if s)
     full = "\n".join(x for x in (top_html, body, bottom_html) if x)
-    full = _renumber_h2_sections(full)
+    full = polish_report_structure(full)
     full = ensure_review_box(full)
     return {
         "content": full,
@@ -2703,7 +2761,7 @@ def html_to_docx_bytes(
     normal_style.font.name = "Prompt"
     normal_style.font.size = Pt(11)
 
-    raw_html = html_str or ""
+    raw_html = polish_report_structure(html_str or "")
     b = branding or {}
     banner_hex = str(b.get("banner_color") or "#D6EEF8").strip().lstrip("#")
     is_corp = ("corp-letterhead" in raw_html) or ("NET ZERO TO SUSTAINABILITY" in raw_html)

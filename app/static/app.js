@@ -1510,6 +1510,7 @@
     host.innerHTML = '';
     const src = document.createElement('div');
     src.innerHTML = html || '<p><br></p>';
+    if (window.SarupA4Pager?.polishDocumentDom) window.SarupA4Pager.polishDocumentDom(src);
     const queue = flattenBlocks(src);
     const pages = [createSheet(host, orient)];
     let page = pages[0];

@@ -31,6 +31,7 @@ from app.ai_client import (
     extract_text_from_url,
     extract_title_from_html,
     fetch_verified_web_enrichment,
+    polish_report_structure,
     polish_transcript,
     append_web_reference_box,
     get_effective_ai_config,
@@ -1652,7 +1653,7 @@ def page_public_share(token: str):
     author = html_lib.escape(row.get("author_name") or row.get("author_username") or "Sarup AI")
     updated = html_lib.escape(row.get("updated_at") or "")
     orientation = _normalize_orientation(row.get("page_orientation"))
-    body_html = row.get("content_html") or "<p></p>"
+    body_html = polish_report_structure(row.get("content_html") or "<p></p>")
     safe_token = html_lib.escape(token, quote=True)
 
     page = f"""<!DOCTYPE html>
@@ -1664,7 +1665,7 @@ def page_public_share(token: str):
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=26" />
+  <link rel="stylesheet" href="/static/styles.css?v=27" />
   <style>
     html, body {{
       margin: 0;
@@ -1832,7 +1833,7 @@ def page_public_share(token: str):
     </main>
   </div>
 
-  <script src="/static/a4-pager.js?v=26"></script>
+  <script src="/static/a4-pager.js?v=27"></script>
   <script>
     (function () {{
       const orient = "{orientation}";

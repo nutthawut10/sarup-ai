@@ -271,12 +271,78 @@
     return sp;
   }
 
+  function polishDocumentDom(root) {
+    if (!root) return;
+    // 1. Deduplicate repeated prefix labels inside a single UL/OL (e.g. "ประเด็นปัญหา:", "Action Item:")
+    root.querySelectorAll('ul, ol').forEach((list) => {
+      const items = Array.from(list.children).filter((c) => c.tagName === 'LI');
+      if (items.length < 2) return;
+      const getLead = (li) => {
+        const firstEl = li.firstElementChild;
+        if (firstEl && (firstEl.tagName === 'STRONG' || firstEl.tagName === 'B')) {
+          const prevTxt = (li.firstChild && li.firstChild.nodeType === 3) ? li.firstChild.textContent.trim() : '';
+          if (!prevTxt) {
+            const t = (firstEl.textContent || '').trim();
+            const m = t.match(/^([^:：]{2,40})\s*[:：]\s*$/);
+            if (m) return { key: m[1].replace(/\s+/g, ' ').toLowerCase(), type: 'el', el: firstEl };
+          }
+        }
+        const firstNode = li.firstChild;
+        if (firstNode && firstNode.nodeType === 3) {
+          const m = firstNode.data.match(/^\s*([^:：\n]{2,40})\s*[:：]\s*/);
+          if (m) return { key: m[1].replace(/\s+/g, ' ').toLowerCase(), type: 'text', node: firstNode, len: m[0].length };
+        }
+        return null;
+      };
+      const leads = items.map(getLead);
+      const counts = {};
+      leads.forEach((ld) => { if (ld) counts[ld.key] = (counts[ld.key] || 0) + 1; });
+      leads.forEach((ld) => {
+        if (!ld || counts[ld.key] < 2) return;
+        if (ld.type === 'el') {
+          const next = ld.el.nextSibling;
+          ld.el.remove();
+          if (next && next.nodeType === 3) next.data = next.data.replace(/^\s+/, '');
+        } else if (ld.type === 'text') {
+          ld.node.data = ld.node.data.slice(ld.len);
+        }
+      });
+    });
+
+    // 2. Hierarchical numbering: H2 -> 1., 2., 3. and H3 -> 1.1, 1.2, 2.1, 2.2
+    let h2 = 0;
+    let h3 = 0;
+    root.querySelectorAll('h2, h3').forEach((el) => {
+      if (el.closest('.corp-letterhead, .corp-exec-box, .corp-review-box, .corp-web-ref')) return;
+      const stripNum = (node) => {
+        const tw = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+        const first = tw.nextNode();
+        if (first) {
+          first.data = first.data
+            .replace(/^\s*(?:\d+(?:\.\d+)*[\.\)]?|[๑-๙๐]+\.)\s*/, '')
+            .replace(/^\s*ช่วงที่\s*\d+\s*[:：\-–—]\s*/, '');
+        }
+      };
+      stripNum(el);
+      if (el.tagName === 'H2') {
+        h2 += 1;
+        h3 = 0;
+        el.insertBefore(document.createTextNode(`${h2}. `), el.firstChild);
+      } else {
+        if (h2 === 0) h2 = 1;
+        h3 += 1;
+        el.insertBefore(document.createTextNode(`${h2}.${h3} `), el.firstChild);
+      }
+    });
+  }
+
   function paginateHtml(html, host, orient, options) {
     const editable = Boolean(options && options.editable);
     const o = orient === 'landscape' ? 'landscape' : 'portrait';
     host.innerHTML = '';
     const src = document.createElement('div');
     src.innerHTML = html || '<p><br></p>';
+    if (!options || options.polish !== false) polishDocumentDom(src);
     const queue = flattenBlocks(src);
     const pages = [createSheet(host, o, editable)];
     let page = pages[0];
@@ -395,6 +461,7 @@
 
   global.SarupA4Pager = {
     paginateHtml,
+    polishDocumentDom,
     fitPagesToStage,
     printPaginatedSheets,
   };
