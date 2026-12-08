@@ -4,12 +4,14 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import httpx
 
-from app.ai_client import get_effective_ai_config
+from app.ai_client import GROQ_API_BASE, get_effective_ai_config
 from app.config import DATA_DIR
 
 SUPPORTED_AUDIO_EXTENSIONS = {
@@ -369,6 +371,156 @@ def transcribe_audio_file(
                 pass
 
 
+async def transcribe_via_groq_direct(
+    in_path: str,
+    filename: str,
+    language: Optional[str] = None,
+    job_id: str = "",
+    groq_api_key: str = "",
+    groq_whisper_model: str = "whisper-large-v3-turbo",
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    if not groq_api_key:
+        raise RuntimeError("ยังไม่ได้ตั้งค่า Groq API Key")
+    safe_jid = re.sub(r"[^a-zA-Z0-9_-]", "", job_id or uuid.uuid4().hex[:10])[:40]
+    chunk_dir = Path(tempfile.gettempdir()) / f"sarup_groq_{safe_jid}_{uuid.uuid4().hex[:6]}"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    chunk_pattern = str(chunk_dir / f"chunk_{safe_jid}_%03d.mp3")
+    t0 = time.perf_counter()
+
+    try:
+        if progress_cb:
+            progress_cb("[8%] กำลังแปลงและแบ่งไฟล์เสียงเป็น 10 นาที MP3 สำหรับ Groq Whisper...")
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            in_path,
+            "-vn",
+            "-af",
+            "highpass=f=80,lowpass=f=7600,loudnorm=I=-16:TP=-1.5:LRA=11",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-b:a",
+            "64k",
+            "-f",
+            "segment",
+            "-segment_time",
+            "600",
+            chunk_pattern,
+        ]
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=600,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or b"").decode("utf-8", errors="replace")[-300:]
+            raise RuntimeError(f"ffmpeg split failed: {err_tail.strip()}")
+
+        chunk_files = sorted(chunk_dir.glob(f"chunk_{safe_jid}_*.mp3"))
+        if not chunk_files:
+            raise RuntimeError("ไม่พบไฟล์เสียงหลังแบ่งไฟล์ด้วย ffmpeg")
+
+        total_chunks = len(chunk_files)
+        sem = asyncio.Semaphore(3)
+        completed = 0
+        lang_val = (language or "").strip().lower()
+        lang_arg = None if (not lang_val or lang_val == "auto") else lang_val[:8]
+        headers = {"Authorization": f"Bearer {groq_api_key}"}
+
+        async def _send_chunk(idx: int, cpath: Path) -> tuple[int, dict[str, Any]]:
+            nonlocal completed
+            async with sem:
+                form_data: dict[str, Any] = {
+                    "model": groq_whisper_model,
+                    "response_format": "verbose_json",
+                    "temperature": "0",
+                }
+                if lang_arg:
+                    form_data["language"] = lang_arg
+                if lang_arg in ("th", None):
+                    form_data["prompt"] = THAI_CORPORATE_PROMPT
+
+                chunk_bytes = await asyncio.to_thread(cpath.read_bytes)
+                files = {"file": (cpath.name, chunk_bytes, "audio/mpeg")}
+                async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
+                    resp = await client.post(
+                        f"{GROQ_API_BASE}/audio/transcriptions",
+                        headers=headers,
+                        data=form_data,
+                        files=files,
+                    )
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Groq Whisper HTTP {resp.status_code}: {resp.text[:300]}")
+                body = resp.json()
+                completed += 1
+                if progress_cb:
+                    pct = min(96, max(15, int(15 + (completed / float(total_chunks)) * 80)))
+                    progress_cb(f"[{pct}%] Groq Whisper Chunk {completed}/{total_chunks} ({groq_whisper_model})")
+                return idx, body
+
+        results = await asyncio.gather(*(_send_chunk(i, p) for i, p in enumerate(chunk_files)))
+        results.sort(key=lambda x: x[0])
+
+        segments: list[dict[str, Any]] = []
+        lines: list[str] = []
+        prev_clean = ""
+        total_dur = 0.0
+        detected_lang = lang_arg or "th"
+
+        for idx, body in results:
+            offset = idx * 600.0
+            c_dur = float(body.get("duration") or 0.0)
+            total_dur = max(total_dur, offset + c_dur)
+            if body.get("language"):
+                detected_lang = str(body["language"])
+            segs = body.get("segments") or []
+            if segs:
+                for seg in segs:
+                    txt = _clean_segment_text(str(seg.get("text") or ""), prev_clean)
+                    if not txt:
+                        continue
+                    prev_clean = txt
+                    st = round(offset + float(seg.get("start") or 0.0), 2)
+                    en = round(offset + float(seg.get("end") or 0.0), 2)
+                    ts = _format_mm_ss(st)
+                    segments.append({"start": st, "end": en, "timestamp": ts, "text": txt})
+                    lines.append(f"{ts} {txt}")
+            else:
+                txt = _clean_segment_text(str(body.get("text") or ""), prev_clean)
+                if txt:
+                    prev_clean = txt
+                    ts = _format_mm_ss(offset)
+                    segments.append({"start": offset, "end": round(offset + c_dur, 2), "timestamp": ts, "text": txt})
+                    lines.append(f"{ts} {txt}")
+
+        return {
+            "transcript": "\n".join(lines).strip(),
+            "segments": segments,
+            "language": detected_lang,
+            "duration_sec": round(total_dur, 2),
+            "engine": "Groq Cloud LPU (Direct)",
+            "model": groq_whisper_model,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    finally:
+        for f in chunk_dir.glob("*"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        try:
+            chunk_dir.rmdir()
+        except OSError:
+            pass
+
+
 async def transcribe_audio_path_async(
     in_path: str,
     filename: str,
@@ -376,16 +528,50 @@ async def transcribe_audio_path_async(
     job_id: str = "",
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
-    # 1. Try offloading to ai.nutthawut.dev (Colab T4 GPU) first!
+    cfg = get_effective_ai_config()
+    engine_pref = (cfg.get("whisper_engine") or "auto").strip().lower()
+    groq_key = (cfg.get("groq_api_key") or "").strip()
+    groq_w_model = (cfg.get("groq_whisper_model") or "whisper-large-v3-turbo").strip()
+
+    if engine_pref == "local":
+        if progress_cb:
+            progress_cb("กำลังถอดเสียงด้วย Server CPU (Local Whisper)...")
+        return await asyncio.to_thread(transcribe_audio_path, in_path, filename, language, job_id)
+
+    # 1. Direct Groq Whisper when explicitly selected or auto with direct Groq key in sarup-ai
+    if groq_key and engine_pref in ("groq", "auto"):
+        try:
+            if progress_cb:
+                progress_cb("กำลังถอดเสียงความเร็วสูงด้วย Groq Cloud Whisper...")
+            return await transcribe_via_groq_direct(
+                in_path=in_path,
+                filename=filename,
+                language=language,
+                job_id=job_id,
+                groq_api_key=groq_key,
+                groq_whisper_model=groq_w_model,
+                progress_cb=progress_cb,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as groq_exc:
+            if engine_pref == "groq":
+                raise
+            if progress_cb:
+                progress_cb(f"Groq Direct ไม่พร้อม ({str(groq_exc)[:60]}) — สลับส่งไปยัง AI Gateway...")
+
+    # 2. Try offloading to ai.nutthawut.dev (Groq / Colab T4 GPU)
     try:
         if progress_cb:
-            progress_cb("กำลังส่งไฟล์เสียงไปแปลงและถอดความบน Colab T4 GPU (ai.nutthawut.dev)...")
+            progress_cb("กำลังส่งไฟล์เสียงไปแปลงและถอดความผ่าน AI Gateway (ai.nutthawut.dev)...")
         return await transcribe_via_ai_gateway(in_path, filename, language=language, job_id=job_id, progress_cb=progress_cb)
     except asyncio.CancelledError:
         raise
     except Exception as remote_exc:
+        if engine_pref == "ai_gateway":
+            raise
         if progress_cb:
-            progress_cb(f"Colab GPU ไม่พร้อม ({str(remote_exc)[:80]}) — สลับถอดเสียงด้วย Server CPU อัตโนมัติ...")
+            progress_cb(f"AI Gateway ไม่พร้อม ({str(remote_exc)[:80]}) — สลับถอดเสียงด้วย Server CPU อัตโนมัติ...")
         return await asyncio.to_thread(transcribe_audio_path, in_path, filename, language, job_id)
 
 

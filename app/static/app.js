@@ -1774,27 +1774,20 @@
     const sel = $('sum-template-select');
     if (!sel) return;
     const prev = sel.value;
-    const primaryTpl = state.templates.find((t) => t.is_primary) || state.templates.find((t) => isPoonpholTemplate(t));
 
     sel.innerHTML =
-      '<option value="">ไม่ต้องใช้เทมเพลต (จัดโครงสร้างอัตโนมัติ)</option>' +
+      '<option value="">สรุปอิสระละเอียดตามบริบทจริง (ไม่ยึดเทมเพลต — แนะนำ)</option>' +
       state.templates
         .map((t) => {
-          const prefix = t.is_primary ? '★ [หลัก] ' : '';
+          const prefix = t.is_primary ? '★ [องค์กร] ' : '';
           return `<option value="${t.id}">${prefix}${escapeHtml(t.name)}${t.category ? ` (${escapeHtml(t.category)})` : ''}</option>`;
         })
         .join('');
 
     if (prev && state.templates.some((t) => String(t.id) === String(prev))) {
       sel.value = prev;
-    } else if (!state.templateUserChanged && primaryTpl) {
-      sel.value = String(primaryTpl.id);
-      const toneSel = $('sum-tone');
-      if (toneSel && !state.toneUserChanged) {
-        toneSel.value = 'corporate_memo';
-      }
     } else {
-      sel.value = prev;
+      sel.value = '';
     }
   }
 
@@ -2036,6 +2029,7 @@
     try {
       const res = await api('/api/admin/settings');
       const s = res?.settings || res || {};
+      if ($('set-ai-provider')) $('set-ai-provider').value = s.ai_provider || 'ai_gateway';
       $('set-ai-base-url').value = s.ai_base_url || s.SARUP_AI_BASE_URL || 'https://ai.nutthawut.dev/v1';
       $('set-ai-model').value = s.ai_model || s.SARUP_AI_MODEL || 'qwen2.5:7b';
       $('set-system-prompt').value = s.prompt_executive || s.system_prompt || '';
@@ -2043,6 +2037,16 @@
       if (s.ai_api_key_masked || s.has_ai_api_key || s.has_api_key) {
         $('set-ai-key-hint').textContent = `คีย์ปัจจุบัน: ${s.ai_api_key_masked || 'ตั้งค่าแล้ว (ซ่อนไว้)'}`;
       }
+      if ($('set-groq-api-key')) $('set-groq-api-key').value = '';
+      if ($('set-groq-key-hint')) {
+        $('set-groq-key-hint').textContent =
+          s.groq_api_key_masked || s.has_groq_api_key
+            ? `คีย์ปัจจุบัน: ${s.groq_api_key_masked || 'ตั้งค่าแล้ว (ซ่อนไว้)'}`
+            : 'ยังไม่ได้ตั้งค่า Groq API Key';
+      }
+      if ($('set-groq-llm-model')) $('set-groq-llm-model').value = s.groq_llm_model || 'llama-3.3-70b-versatile';
+      if ($('set-groq-whisper-model')) $('set-groq-whisper-model').value = s.groq_whisper_model || 'whisper-large-v3-turbo';
+      if ($('set-whisper-engine')) $('set-whisper-engine').value = s.whisper_engine || 'auto';
     } catch (_) {
       // ignore
     }
@@ -2679,15 +2683,52 @@
       }
     });
 
+    $('btn-test-sarup-groq')?.addEventListener('click', async () => {
+      const btn = $('btn-test-sarup-groq');
+      const out = $('sarup-groq-test-result');
+      const body = {};
+      const keyVal = ($('set-groq-api-key')?.value || '').trim();
+      const modelVal = ($('set-groq-llm-model')?.value || '').trim();
+      if (keyVal) body.groq_api_key = keyVal;
+      if (modelVal) body.groq_llm_model = modelVal;
+
+      btn.disabled = true;
+      showIsland('กำลังทดสอบการเชื่อมต่อ Groq API...', 'loading');
+      try {
+        const res = await api('/api/admin/test-groq', { method: 'POST', body });
+        const ms = res?.latency_ms != null ? `${Math.round(res.latency_ms)} ms` : '';
+        const reply = (res?.reply || '').trim();
+        if (out) {
+          out.textContent = `Groq OK (${ms})${reply ? ` · ตอบกลับ: ${reply}` : ''}`;
+          out.classList.remove('hidden');
+        }
+        showIsland(`เชื่อมต่อ Groq สำเร็จ (${ms})`, 'success', 3200);
+      } catch (err) {
+        if (out) {
+          out.textContent = `ทดสอบไม่ผ่าน: ${err.message}`;
+          out.classList.remove('hidden');
+        }
+        showIsland(`ทดสอบ Groq ไม่สำเร็จ: ${err.message}`, 'error', 4200);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     $('admin-settings-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const body = {
+        ai_provider: $('set-ai-provider')?.value || 'ai_gateway',
         ai_base_url: $('set-ai-base-url').value.trim(),
         ai_model: $('set-ai-model').value.trim(),
+        groq_llm_model: ($('set-groq-llm-model')?.value || '').trim() || 'llama-3.3-70b-versatile',
+        groq_whisper_model: $('set-groq-whisper-model')?.value || 'whisper-large-v3-turbo',
+        whisper_engine: $('set-whisper-engine')?.value || 'auto',
         prompt_executive: $('set-system-prompt').value.trim() || undefined,
       };
       const apiKey = $('set-ai-api-key').value.trim();
       if (apiKey) body.ai_api_key = apiKey;
+      const groqKey = ($('set-groq-api-key')?.value || '').trim();
+      if (groqKey) body.groq_api_key = groqKey;
 
       showIsland('กำลังบันทึกการตั้งค่า AI...', 'loading');
       try {

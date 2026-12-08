@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
   <!-- Status Pill (Minimalist Top Notification) -->
@@ -427,7 +427,7 @@
                 <div class="form-group" style="margin-bottom:0;">
                   <label for="sum-template-select">จัดรูปแบบตามเทมเพลต (Template-Guided)</label>
                   <select id="sum-template-select" class="field-select sm-full">
-                    <option value="">ไม่ต้องใช้เทมเพลต (จัดโครงสร้างอัตโนมัติ)</option>
+                    <option value="" selected>สรุปอิสระละเอียดตามบริบทจริง (ไม่ยึดเทมเพลต — แนะนำ)</option>
                   </select>
                 </div>
               </div>
@@ -827,6 +827,13 @@
                 <p class="card-desc">การเปลี่ยนแปลงจะมีผลทันทีกับระบบสรุปและการตรวจสอบความถูกต้อง</p>
                 <form id="admin-settings-form" class="settings-form">
                   <div class="form-group">
+                    <label for="set-ai-provider">ผู้ให้บริการ AI หลัก (AI Provider)</label>
+                    <select id="set-ai-provider" class="field-select sm-full">
+                      <option value="ai_gateway">AI Gateway (ai.nutthawut.dev)</option>
+                      <option value="groq">Groq Cloud โดยตรง (เร็วมาก 70B)</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
                     <label for="set-ai-base-url">AI Gateway Base URL</label>
                     <input type="url" id="set-ai-base-url" class="field-input mono-text" placeholder="https://ai.nutthawut.dev/v1" />
                   </div>
@@ -836,14 +843,51 @@
                     <span class="meta-hint" id="set-ai-key-hint">คีย์ปัจจุบันถูกซ่อนไว้</span>
                   </div>
                   <div class="form-group">
-                    <label for="set-ai-model">Default AI Model</label>
+                    <label for="set-ai-model">Default AI Model (Gateway)</label>
                     <input type="text" id="set-ai-model" class="field-input mono-text" placeholder="qwen2.5:7b" />
+                  </div>
+
+                  <div class="divider-label"><span>Groq Cloud Engine &amp; Whisper Routing</span></div>
+
+                  <div class="form-group">
+                    <label for="set-groq-api-key">Groq API Key (gsk_...)</label>
+                    <input type="password" id="set-groq-api-key" class="field-input mono-text" placeholder="เว้นว่างไว้หากไม่ต้องการเปลี่ยนคีย์เดิม" autocomplete="off" />
+                    <span class="meta-hint" id="set-groq-key-hint">ยังไม่ได้ตั้งค่า Groq API Key</span>
+                  </div>
+                  <div class="editorial-opt-row">
+                    <div class="form-group">
+                      <label for="set-groq-llm-model">Groq LLM Model</label>
+                      <input type="text" id="set-groq-llm-model" class="field-input mono-text" list="groq-llm-model-list" placeholder="llama-3.3-70b-versatile" />
+                      <datalist id="groq-llm-model-list">
+                        <option value="llama-3.3-70b-versatile"></option>
+                        <option value="qwen/qwen3-32b"></option>
+                        <option value="llama-3.1-8b-instant"></option>
+                      </datalist>
+                    </div>
+                    <div class="form-group">
+                      <label for="set-groq-whisper-model">Groq Whisper Model</label>
+                      <select id="set-groq-whisper-model" class="field-select sm-full">
+                        <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (เร็วมาก)</option>
+                        <option value="whisper-large-v3">whisper-large-v3 (ละเอียดสูง)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label for="set-whisper-engine">เอนจินถอดเสียง (Whisper Engine)</label>
+                    <select id="set-whisper-engine" class="field-select sm-full">
+                      <option value="auto">Auto (Groq -&gt; Colab GPU -&gt; CPU)</option>
+                      <option value="groq">Groq Whisper</option>
+                      <option value="ai_gateway">AI Gateway (Colab GPU)</option>
+                      <option value="local">Server CPU</option>
+                    </select>
                   </div>
                   <div class="form-group">
                     <label for="set-system-prompt">Prompt สำหรับโหมด Executive (ไม่บังคับ)</label>
                     <textarea id="set-system-prompt" class="field-textarea" rows="3" placeholder="คำสั่งพื้นฐานเพิ่มเติม..."></textarea>
                   </div>
-                  <div class="form-actions-right">
+                  <div id="sarup-groq-test-result" class="meta-hint mono-text hidden" style="margin-bottom:10px;"></div>
+                  <div class="form-actions-right" style="gap:8px; flex-wrap:wrap;">
+                    <button type="button" class="btn-outline" id="btn-test-sarup-groq">ทดสอบ Groq API</button>
                     <button type="submit" class="btn-primary">บันทึกการตั้งค่า AI</button>
                   </div>
                 </form>
@@ -1198,6 +1242,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>

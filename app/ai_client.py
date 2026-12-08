@@ -225,6 +225,21 @@ ASSIST_PROMPTS: dict[str, str] = {
 }
 
 
+FREEFORM_DEEP_CONTEXT_RULES = (
+    "โหมดสรุปอิสระละเอียดตามบริบทจริง (Context-Driven Deep Summary — ไม่มีเทมเพลตบังคับ):\n"
+    "1. วิเคราะห์เนื้อหาที่พูดคุยหรือระบุอยู่จริงในต้นฉบับ แล้วออกแบบหัวข้อหลัก (<h1>, <h2>, <h3>) ให้สอดคล้องกับเรื่องจริงที่เกิดขึ้น\n"
+    "2. ห้ามยัดเยียดหัวข้อสำเร็จรูปที่ไม่เกี่ยวข้องกับต้นฉบับ (เช่น ห้ามสร้างหัวข้อ 'วัตถุประสงค์', 'ข้อจำกัด', 'เอกสารแนบ' "
+    "หรือข้อความตัวอย่างแบบฟอร์มหากต้นฉบับไม่ได้กล่าวถึง)\n"
+    "3. อธิบายสาระสำคัญอย่างละเอียดครบถ้วน มีบริบท เหตุผล ตัวเลข วันที่ จำนวนเงิน ข้อตกลง มติ ประเด็นจากแต่ละฝ่าย/ผู้พูด "
+    "คำถามที่ยังเปิดอยู่ และแนวทางดำเนินการขั้นต่อไป โดยใช้ย่อหน้าประกอบกับ bullet points ที่มีคำนำหน้าตัวหนา\n"
+    "4. สร้างตาราง (Markdown/HTML Table) เฉพาะเมื่อต้นฉบับมีข้อมูลเชิงตัวเลข การเปรียบเทียบ หรือรายการงาน (Action Items) จริงเท่านั้น\n"
+    "5. เขียนภาษาไทยให้คมชัด ลื่นไหล เป็นธรรมชาติเหมือนนักวิเคราะห์หรือเลขานุการอาวุโสสรุปด้วยตนเอง "
+    "ห้ามเขียนคำขอโทษ (เช่น 'ขออภัยในความสับสน', 'คลิปวิดีโอที่ให้มา') ห้ามมีตัวอักษรภาษาจีน (CJK) และห้ามแต่งข้อเท็จจริงเพิ่ม"
+)
+
+GROQ_API_BASE = "https://api.groq.com/openai/v1"
+
+
 def get_effective_ai_config() -> dict[str, str]:
     settings: dict[str, str] = {}
     try:
@@ -235,10 +250,25 @@ def get_effective_ai_config() -> dict[str, str]:
     base_url = (settings.get("ai_base_url") or AI_BASE_URL or "https://ai.nutthawut.dev/v1").strip().rstrip("/")
     api_key = (settings.get("ai_api_key") or AI_API_KEY or "").strip()
     model = (settings.get("ai_model") or AI_MODEL or "qwen2.5:7b").strip()
+    ai_provider = (settings.get("ai_provider") or "ai_gateway").strip().lower()
+    if ai_provider not in ("ai_gateway", "groq"):
+        ai_provider = "ai_gateway"
+    groq_api_key = (settings.get("groq_api_key") or "").strip()
+    groq_llm_model = (settings.get("groq_llm_model") or "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+    groq_whisper_model = (settings.get("groq_whisper_model") or "whisper-large-v3-turbo").strip() or "whisper-large-v3-turbo"
+    whisper_engine = (settings.get("whisper_engine") or "auto").strip().lower()
+    if whisper_engine not in ("auto", "groq", "ai_gateway", "local"):
+        whisper_engine = "auto"
+
     return {
         "base_url": base_url,
         "api_key": api_key,
         "model": model,
+        "ai_provider": ai_provider,
+        "groq_api_key": groq_api_key,
+        "groq_llm_model": groq_llm_model,
+        "groq_whisper_model": groq_whisper_model,
+        "whisper_engine": whisper_engine,
         "prompt_executive": settings.get("prompt_executive") or DEFAULT_SUMMARY_PROMPTS["executive"],
         "prompt_bullets": settings.get("prompt_bullets") or DEFAULT_SUMMARY_PROMPTS["bullets"],
         "prompt_meeting": settings.get("prompt_meeting") or DEFAULT_SUMMARY_PROMPTS["meeting"],
@@ -312,7 +342,7 @@ async def call_ai_chat(
     target_model = (model or cfg["model"] or "qwen2.5:7b").strip()
     headers = _auth_headers(api_key)
 
-    async def _post_chat(model_name: str) -> tuple[str, float]:
+    async def _post_chat_to(endpoint_base: str, req_headers: dict[str, str], model_name: str) -> tuple[str, float]:
         t0 = time.perf_counter()
         payload = {
             "model": model_name,
@@ -323,8 +353,8 @@ async def call_ai_chat(
         }
         async with httpx.AsyncClient(timeout=240.0, follow_redirects=True) as client:
             resp = await client.post(
-                f"{base_url}/chat/completions",
-                headers=headers,
+                f"{endpoint_base}/chat/completions",
+                headers=req_headers,
                 json=payload,
             )
             resp.raise_for_status()
@@ -332,12 +362,32 @@ async def call_ai_chat(
         latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         choices = body.get("choices") or []
         if not choices:
-            raise RuntimeError("AI Gateway returned empty choices")
+            raise RuntimeError("AI endpoint returned empty choices")
         msg = choices[0].get("message") or {}
         content = (msg.get("content") or "").strip()
         if not content:
-            raise RuntimeError("AI Gateway returned empty content")
+            raise RuntimeError("AI endpoint returned empty content")
         return content, latency_ms
+
+    # Direct Groq Cloud routing when ai_provider == "groq" and groq_api_key is configured
+    if cfg.get("ai_provider") == "groq" and cfg.get("groq_api_key"):
+        groq_model = (model or cfg.get("groq_llm_model") or "llama-3.3-70b-versatile").strip()
+        if groq_model.lower() in ("qwen2.5:7b", "qwen2.5-7b", "qwen2.5:1.5b"):
+            groq_model = cfg.get("groq_llm_model") or "llama-3.3-70b-versatile"
+        groq_headers = _auth_headers(cfg["groq_api_key"])
+        try:
+            content, latency_ms = await _post_chat_to(GROQ_API_BASE, groq_headers, groq_model)
+            return {
+                "content": content,
+                "model_used": f"groq/{groq_model}",
+                "latency_ms": latency_ms,
+            }
+        except Exception:
+            # Automatically fall back to ai.nutthawut.dev if direct Groq fails
+            pass
+
+    async def _post_chat(model_name: str) -> tuple[str, float]:
+        return await _post_chat_to(base_url, headers, model_name)
 
     last_err: Optional[Exception] = None
     for attempt in range(2):
@@ -401,6 +451,8 @@ def build_summary_system_prompt(
 
     if is_corp:
         sections.append(POONPHOL_CORPORATE_WRITING_RULES)
+    elif not template_html:
+        sections.append(FREEFORM_DEEP_CONTEXT_RULES)
 
     if template_html:
         tpl_label = template_name or "เทมเพลตที่ผู้ใช้เลือก"

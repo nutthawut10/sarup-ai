@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from app.ai_client import (
     ASSIST_PROMPTS,
+    GROQ_API_BASE,
     build_summary_system_prompt,
     call_ai_chat,
     check_ai_gateway_health,
@@ -183,10 +184,20 @@ class AdminSettingsPatchPayload(BaseModel):
     ai_base_url: Optional[str] = None
     ai_api_key: Optional[str] = None
     ai_model: Optional[str] = None
+    ai_provider: Optional[str] = None
+    groq_api_key: Optional[str] = None
+    groq_llm_model: Optional[str] = None
+    groq_whisper_model: Optional[str] = None
+    whisper_engine: Optional[str] = None
     prompt_executive: Optional[str] = None
     prompt_bullets: Optional[str] = None
     prompt_meeting: Optional[str] = None
     prompt_custom: Optional[str] = None
+
+
+class TestGroqPayload(BaseModel):
+    groq_api_key: Optional[str] = None
+    groq_llm_model: Optional[str] = None
 
 
 class BrandingUpdatePayload(BaseModel):
@@ -2147,6 +2158,12 @@ def api_admin_get_settings(_admin: dict[str, Any] = Depends(require_admin)):
             "ai_api_key_masked": _mask_key(cfg["api_key"]),
             "has_ai_api_key": bool(cfg["api_key"]),
             "ai_model": cfg["model"],
+            "ai_provider": cfg["ai_provider"],
+            "groq_api_key_masked": _mask_key(cfg["groq_api_key"]),
+            "has_groq_api_key": bool(cfg["groq_api_key"]),
+            "groq_llm_model": cfg["groq_llm_model"],
+            "groq_whisper_model": cfg["groq_whisper_model"],
+            "whisper_engine": cfg["whisper_engine"],
             "prompt_executive": cfg["prompt_executive"],
             "prompt_bullets": cfg["prompt_bullets"],
             "prompt_meeting": cfg["prompt_meeting"],
@@ -2165,6 +2182,11 @@ def api_admin_patch_settings(
         "ai_base_url": payload.ai_base_url,
         "ai_api_key": payload.ai_api_key,
         "ai_model": payload.ai_model,
+        "ai_provider": payload.ai_provider,
+        "groq_api_key": payload.groq_api_key,
+        "groq_llm_model": payload.groq_llm_model,
+        "groq_whisper_model": payload.groq_whisper_model,
+        "whisper_engine": payload.whisper_engine,
         "prompt_executive": payload.prompt_executive,
         "prompt_bullets": payload.prompt_bullets,
         "prompt_meeting": payload.prompt_meeting,
@@ -2176,7 +2198,11 @@ def api_admin_patch_settings(
             val = v.strip()
             if k == "ai_base_url":
                 val = val.rstrip("/")
-            if k == "ai_api_key" and val == "":
+            if k in ("ai_api_key", "groq_api_key") and val == "":
+                continue
+            if k == "ai_provider" and val.lower() not in ("ai_gateway", "groq"):
+                continue
+            if k == "whisper_engine" and val.lower() not in ("auto", "groq", "ai_gateway", "local"):
                 continue
             set_setting(k, val)
             changed.append(k)
@@ -2191,12 +2217,73 @@ def api_admin_patch_settings(
             "ai_api_key_masked": _mask_key(cfg["api_key"]),
             "has_ai_api_key": bool(cfg["api_key"]),
             "ai_model": cfg["model"],
+            "ai_provider": cfg["ai_provider"],
+            "groq_api_key_masked": _mask_key(cfg["groq_api_key"]),
+            "has_groq_api_key": bool(cfg["groq_api_key"]),
+            "groq_llm_model": cfg["groq_llm_model"],
+            "groq_whisper_model": cfg["groq_whisper_model"],
+            "whisper_engine": cfg["whisper_engine"],
             "prompt_executive": cfg["prompt_executive"],
             "prompt_bullets": cfg["prompt_bullets"],
             "prompt_meeting": cfg["prompt_meeting"],
             "prompt_custom": cfg["prompt_custom"],
         },
     }
+
+
+@app.post("/api/admin/test-groq")
+async def api_admin_test_groq(
+    payload: Optional[TestGroqPayload] = Body(default=None),
+    _admin: dict[str, Any] = Depends(require_admin),
+):
+    import httpx as _httpx
+
+    cfg = get_effective_ai_config()
+    api_key = ((payload.groq_api_key if payload else None) or "").strip() or cfg["groq_api_key"]
+    llm_model = ((payload.groq_llm_model if payload else None) or "").strip() or cfg["groq_llm_model"]
+    if not api_key:
+        raise HTTPException(status_code=400, detail="ยังไม่ได้ระบุ Groq API Key (gsk_...)")
+
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    t0 = time.perf_counter()
+    try:
+        async with _httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+            m_resp = await client.get(f"{GROQ_API_BASE}/models", headers=headers)
+            if m_resp.status_code >= 400:
+                raise HTTPException(status_code=400, detail=f"Groq /models HTTP {m_resp.status_code}: {m_resp.text[:250]}")
+            m_data = (m_resp.json() or {}).get("data") or []
+            all_models = [str(m.get("id")) for m in m_data if isinstance(m, dict) and m.get("id")]
+            whisper_models = [m for m in all_models if "whisper" in m.lower()]
+            llm_models = [m for m in all_models if "whisper" not in m.lower() and "guard" not in m.lower()]
+
+            c_resp = await client.post(
+                f"{GROQ_API_BASE}/chat/completions",
+                headers=headers,
+                json={
+                    "model": llm_model,
+                    "messages": [{"role": "user", "content": "ตอบสั้นๆ เป็นภาษาไทยว่า: เชื่อมต่อ Groq สำเร็จ"}],
+                    "max_tokens": 40,
+                    "temperature": 0.1,
+                },
+            )
+            if c_resp.status_code >= 400:
+                raise HTTPException(status_code=400, detail=f"Groq Chat HTTP {c_resp.status_code}: {c_resp.text[:250]}")
+            c_body = c_resp.json() or {}
+            reply = str((((c_body.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "models_count": len(all_models),
+            "whisper_models": whisper_models,
+            "llm_models": llm_models[:20],
+            "model_tested": llm_model,
+            "latency_ms": latency_ms,
+            "reply": reply,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"เชื่อมต่อ Groq ไม่สำเร็จ: {exc}")
 
 
 # ---------------------------------------------------------------------------
