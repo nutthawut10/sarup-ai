@@ -2694,9 +2694,10 @@ async def _run_bg_summarize_job(
             summary_html = ensure_poonphol_structure(
                 summary_html,
                 title=doc_title,
-                date_th=date_th,
                 author=author_name,
-                dual_sign=is_dual_sign,
+                date_th=date_th,
+                is_dual_sign=is_dual_sign,
+                branding=get_branding_settings(),
             )
         summary_text = html_to_plain_text(summary_html)
         duration_sec = round(time.perf_counter() - t_start, 2)
