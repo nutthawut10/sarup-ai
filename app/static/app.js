@@ -44,6 +44,15 @@
       source_text: '',
       transcript_text: '',
     },
+    branding: {
+      logo_data_url: '',
+      has_custom_logo: false,
+      logo_height: 42,
+      hashtag: '#NET ZERO TO SUSTAINABILITY',
+      department: 'แผนกพัฒนาดิจิทัลและขับเคลื่อนนวัตกรรมองค์กร',
+      accent_color: '#007A5E',
+      banner_color: '#D6EEF8',
+    },
     lastVerification: null,
     isDirty: false,
     isSaving: false,
@@ -314,11 +323,153 @@
 
   async function bootstrapWorkspace() {
     await Promise.allSettled([
+      loadBranding(),
       loadFolders(),
       loadDocuments(),
       loadTemplates(),
       loadHealth(),
     ]);
+  }
+
+  /* ==================== CORPORATE BRANDING & LOGO (v3.1) ==================== */
+  const DEFAULT_CORP_LOGO_HTML =
+    '<span class="tpl-corp-logos">' +
+    '<span class="tpl-corp-poonphol">Poonphol</span> ' +
+    '<span class="tpl-corp-group">group</span> ' +
+    '<span class="tpl-corp-sep">|</span> ' +
+    '<span class="tpl-corp-cook">กุ๊ก</span>' +
+    '</span>';
+
+  function buildLetterheadInnerHtml(b) {
+    const h = Math.max(24, Math.min(72, Number(b.logo_height) || 42));
+    const accent = escapeHtml(b.accent_color || '#007A5E');
+    const hashtag = escapeHtml(b.hashtag || '#NET ZERO TO SUSTAINABILITY');
+    const logoPart = b.logo_data_url
+      ? `<div class="corp-logo-wrap"><img src="${b.logo_data_url}" alt="Corporate Logo" class="corp-logo-img" style="height:${h}px; width:auto; max-width:280px; object-fit:contain;" /></div>`
+      : `<div class="corp-logo-wrap">${DEFAULT_CORP_LOGO_HTML}</div>`;
+    return `${logoPart}<div class="corp-hashtag" style="color:${accent};">${hashtag}</div>`;
+  }
+
+  function protectCorporateLetterhead() {
+    const editor = $('a4-editor');
+    if (!editor) return;
+    editor.querySelectorAll('.corp-letterhead').forEach((el) => {
+      el.setAttribute('contenteditable', 'false');
+    });
+  }
+
+  async function loadBranding() {
+    try {
+      const res = await api('/api/branding');
+      if (res && res.branding) {
+        state.branding = { ...state.branding, ...res.branding };
+      }
+    } catch (_) {
+      // keep defaults
+    }
+  }
+
+  function updateBrandingPreview() {
+    const b = state.branding;
+    const h = Number($('brand-height-slider')?.value || b.logo_height || 42);
+    const hashtag = ($('brand-hashtag-input')?.value || b.hashtag || '').trim();
+    const accent = ($('brand-accent-input')?.value || b.accent_color || '#007A5E').trim();
+    const banner = ($('brand-banner-input')?.value || b.banner_color || '#D6EEF8').trim();
+
+    if ($('brand-height-val')) $('brand-height-val').textContent = `${h}px`;
+    const slot = $('brand-preview-logo-slot');
+    if (slot) {
+      if (b.logo_data_url) {
+        slot.innerHTML = `<img src="${b.logo_data_url}" alt="Logo Preview" style="height:${h}px; width:auto; max-width:240px; object-fit:contain;" />`;
+      } else {
+        slot.innerHTML = DEFAULT_CORP_LOGO_HTML;
+      }
+    }
+    const lh = $('brand-preview-letterhead');
+    if (lh) lh.style.borderBottomColor = accent;
+    const ht = $('brand-preview-hashtag');
+    if (ht) {
+      ht.textContent = hashtag || '#NET ZERO TO SUSTAINABILITY';
+      ht.style.color = accent;
+    }
+    const bn = $('brand-preview-banner');
+    if (bn) bn.style.backgroundColor = banner;
+
+    const status = $('brand-logo-status');
+    if (status) {
+      status.textContent = b.has_custom_logo
+        ? 'กำลังใช้โลโก้องค์กรที่อัปโหลดไว้'
+        : 'กำลังใช้โลโก้เริ่มต้น Poonphol Group / กุ๊ก';
+    }
+  }
+
+  function openBrandingModal() {
+    const b = state.branding;
+    if ($('brand-height-slider')) $('brand-height-slider').value = String(b.logo_height || 42);
+    if ($('brand-hashtag-input')) $('brand-hashtag-input').value = b.hashtag || '#NET ZERO TO SUSTAINABILITY';
+    if ($('brand-dept-input')) $('brand-dept-input').value = b.department || '';
+    if ($('brand-accent-input')) $('brand-accent-input').value = b.accent_color || '#007A5E';
+    if ($('brand-accent-picker')) $('brand-accent-picker').value = b.accent_color || '#007A5E';
+    if ($('brand-banner-input')) $('brand-banner-input').value = b.banner_color || '#D6EEF8';
+    if ($('brand-banner-picker')) $('brand-banner-picker').value = b.banner_color || '#D6EEF8';
+    updateBrandingPreview();
+    openModal('branding-modal');
+  }
+
+  function applyBrandingToCurrentEditor() {
+    const editor = $('a4-editor');
+    if (!editor) return;
+    const b = state.branding;
+    const accent = b.accent_color || '#007A5E';
+    const banner = b.banner_color || '#D6EEF8';
+
+    let lh = editor.querySelector('.corp-letterhead');
+    if (lh) {
+      lh.setAttribute('contenteditable', 'false');
+      lh.setAttribute('data-branding', '1');
+      lh.style.borderBottomColor = accent;
+      lh.innerHTML = buildLetterheadInnerHtml(b);
+    } else if (state.currentPage === 'editor') {
+      const div = document.createElement('div');
+      div.className = 'corp-letterhead';
+      div.setAttribute('contenteditable', 'false');
+      div.setAttribute('data-branding', '1');
+      div.style.borderBottomColor = accent;
+      div.innerHTML = buildLetterheadInnerHtml(b);
+      editor.prepend(div);
+    }
+
+    editor.querySelectorAll('.corp-subject-banner').forEach((el) => {
+      el.style.backgroundColor = banner;
+    });
+    editor.querySelectorAll('.corp-table th').forEach((el) => {
+      el.style.backgroundColor = banner;
+    });
+    protectCorporateLetterhead();
+    markDocDirty();
+  }
+
+  async function uploadBrandingLogoFile(file) {
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      showIsland('ไฟล์โลโก้ต้องมีขนาดไม่เกิน 5 MB', 'error', 3600);
+      return;
+    }
+    showIsland('กำลังอัปโหลดโลโก้องค์กร...', 'loading');
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await api('/api/branding/logo', { method: 'POST', body: fd });
+      if (res?.branding) state.branding = { ...state.branding, ...res.branding };
+      updateBrandingPreview();
+      if ($('a4-editor')?.querySelector('.corp-letterhead')) {
+        applyBrandingToCurrentEditor();
+      }
+      loadTemplates();
+      showIsland('อัปโหลดโลโก้องค์กรเรียบร้อยแล้ว', 'success', 2800);
+    } catch (err) {
+      showIsland(`อัปโหลดโลโก้ไม่สำเร็จ: ${err.message}`, 'error', 4200);
+    }
   }
 
   /* ==================== NAVIGATION ==================== */
@@ -772,6 +923,7 @@
     $('editor-doc-title').value = state.currentDoc.title;
     $('editor-folder-select').value = state.currentDoc.folder_id ? String(state.currentDoc.folder_id) : '';
     $('a4-editor').innerHTML = state.currentDoc.content_html || '<p><br></p>';
+    protectCorporateLetterhead();
     $('editor-doc-id-badge').textContent = state.currentDoc.id ? `DOC #${state.currentDoc.id}` : 'ร่างใหม่';
     applyOrientation(state.currentDoc.page_orientation);
     state.isDirty = false;
@@ -1524,16 +1676,15 @@
       .map((tpl) => {
         const canDel = !tpl.is_global || state.user?.role === 'admin';
         const isCorp = isPoonpholTemplate(tpl);
+        const b = state.branding || {};
+        const miniLogoHtml = b.has_custom_logo && b.logo_data_url
+          ? `<img src="${b.logo_data_url}" alt="Logo" style="height:22px; width:auto; max-width:130px; object-fit:contain;" />`
+          : DEFAULT_CORP_LOGO_HTML;
         const corpPreviewHtml = isCorp
           ? `
-            <div class="tpl-corp-preview" aria-hidden="true">
-              <span class="tpl-corp-logos">
-                <span class="tpl-corp-poonphol">Poonphol</span>
-                <span class="tpl-corp-group">group</span>
-                <span class="tpl-corp-sep">|</span>
-                <span class="tpl-corp-cook">กุ๊ก</span>
-              </span>
-              <span class="tpl-corp-tag">#NET ZERO TO SUSTAINABILITY</span>
+            <div class="tpl-corp-preview" style="border-bottom-color:${escapeHtml(b.accent_color || '#007A5E')};" aria-hidden="true">
+              <span class="tpl-corp-logos">${miniLogoHtml}</span>
+              <span class="tpl-corp-tag" style="color:${escapeHtml(b.accent_color || '#007A5E')};">${escapeHtml(b.hashtag || '#NET ZERO TO SUSTAINABILITY')}</span>
             </div>`
           : '';
         return `
@@ -1953,6 +2104,97 @@
     $('a4-editor')?.addEventListener('input', markDocDirty);
     $('a4-editor')?.addEventListener('mouseup', captureEditorSelection);
     $('a4-editor')?.addEventListener('keyup', captureEditorSelection);
+    $('a4-editor')?.addEventListener('click', (e) => {
+      if (e.target.closest('.corp-letterhead')) {
+        e.preventDefault();
+        openBrandingModal();
+      }
+    });
+
+    // Corporate Branding & Logo Modal (v3.1)
+    $('btn-editor-branding')?.addEventListener('click', openBrandingModal);
+    $('btn-admin-open-branding')?.addEventListener('click', openBrandingModal);
+
+    const bdz = $('brand-logo-dropzone');
+    const bInput = $('brand-logo-input');
+    bdz?.addEventListener('click', () => bInput.click());
+    bdz?.addEventListener('dragover', (e) => { e.preventDefault(); bdz.classList.add('dragover'); });
+    bdz?.addEventListener('dragleave', () => bdz.classList.remove('dragover'));
+    bdz?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      bdz.classList.remove('dragover');
+      if (e.dataTransfer?.files?.length) uploadBrandingLogoFile(e.dataTransfer.files[0]);
+    });
+    bInput?.addEventListener('change', () => {
+      if (bInput.files?.length) uploadBrandingLogoFile(bInput.files[0]);
+      bInput.value = '';
+    });
+
+    $('btn-brand-reset-logo')?.addEventListener('click', async () => {
+      showIsland('กำลังรีเซ็ตโลโก้เริ่มต้น...', 'loading');
+      try {
+        const res = await api('/api/branding/logo', { method: 'DELETE' });
+        if (res?.branding) state.branding = { ...state.branding, ...res.branding };
+        updateBrandingPreview();
+        if ($('a4-editor')?.querySelector('.corp-letterhead')) {
+          applyBrandingToCurrentEditor();
+        }
+        loadTemplates();
+        showIsland('รีเซ็ตเป็นโลโก้เริ่มต้นแล้ว', 'success', 2400);
+      } catch (err) {
+        showIsland(`รีเซ็ตไม่สำเร็จ: ${err.message}`, 'error');
+      }
+    });
+
+    $('brand-height-slider')?.addEventListener('input', updateBrandingPreview);
+    $('brand-hashtag-input')?.addEventListener('input', updateBrandingPreview);
+    $('brand-accent-picker')?.addEventListener('input', (e) => {
+      $('brand-accent-input').value = e.target.value;
+      updateBrandingPreview();
+    });
+    $('brand-accent-input')?.addEventListener('input', (e) => {
+      if (/^#[0-9a-fA-F]{6}$/.test(e.target.value)) $('brand-accent-picker').value = e.target.value;
+      updateBrandingPreview();
+    });
+    $('brand-banner-picker')?.addEventListener('input', (e) => {
+      $('brand-banner-input').value = e.target.value;
+      updateBrandingPreview();
+    });
+    $('brand-banner-input')?.addEventListener('input', (e) => {
+      if (/^#[0-9a-fA-F]{6}$/.test(e.target.value)) $('brand-banner-picker').value = e.target.value;
+      updateBrandingPreview();
+    });
+
+    $('branding-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = $('btn-brand-save');
+      btn.disabled = true;
+      showIsland('กำลังบันทึกหัวกระดาษและโลโก้องค์กร...', 'loading');
+      try {
+        const res = await api('/api/branding', {
+          method: 'PUT',
+          body: {
+            logo_height: Number($('brand-height-slider').value || 42),
+            hashtag: $('brand-hashtag-input').value.trim(),
+            department: $('brand-dept-input').value.trim(),
+            accent_color: $('brand-accent-input').value.trim(),
+            banner_color: $('brand-banner-input').value.trim(),
+          },
+        });
+        if (res?.branding) state.branding = { ...state.branding, ...res.branding };
+        if (state.currentPage === 'editor' || $('a4-editor')?.querySelector('.corp-letterhead')) {
+          applyBrandingToCurrentEditor();
+          if (state.currentDoc.id) saveCurrentDocument(false, true);
+        }
+        loadTemplates();
+        closeModal('branding-modal');
+        showIsland('บันทึกและอัปเดตหัวกระดาษองค์กรแล้ว', 'success', 2800);
+      } catch (err) {
+        showIsland(`บันทึกไม่สำเร็จ: ${err.message}`, 'error', 4000);
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     // Slash command `/ai <prompt>`
     $('a4-editor')?.addEventListener('keydown', (e) => {
@@ -1984,10 +2226,15 @@
     $('btn-focus-mode')?.addEventListener('click', () => setFocusMode(!state.focusMode));
     $('btn-exit-focus')?.addEventListener('click', () => setFocusMode(false));
 
-    // AI Assistant bar
+    // AI Assistant bar — preserve selection on mousedown before running AI
     document.querySelectorAll('.ai-chip[data-ai-action]').forEach((chip) => {
+      chip.addEventListener('mousedown', (e) => {
+        captureEditorSelection();
+        e.preventDefault();
+      });
       chip.addEventListener('click', () => runAiAssist(chip.dataset.aiAction));
     });
+    $('btn-ai-inline-run')?.addEventListener('mousedown', () => captureEditorSelection());
     $('btn-ai-inline-run')?.addEventListener('click', () => {
       const raw = ($('ai-inline-prompt').value || '').trim();
       if (!raw) {

@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
   <!-- Status Pill (Minimalist Top Notification) -->
@@ -436,6 +436,10 @@
                 <svg class="ico sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
                 <span>ใหม่</span>
               </button>
+              <button type="button" class="btn-outline sm" id="btn-editor-branding" title="เปลี่ยนโลโก้และหัวกระดาษองค์กร">
+                <svg class="ico sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+                <span>โลโก้ / หัวกระดาษ</span>
+              </button>
               <button type="button" class="btn-outline sm" id="btn-editor-verify" title="ตรวจสอบความถูกต้องเทียบต้นฉบับ">
                 <svg class="ico sm" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
                 <span>ตรวจสอบความถูกต้อง</span>
@@ -642,6 +646,16 @@
               </div>
               <div class="health-card-sub" id="hc-ai-detail">OpenAI-Compatible LLM</div>
               <div class="health-card-metric mono-text" id="hc-ai-latency">— ms</div>
+            </div>
+          </div>
+
+          <div class="surface-card branding-shortcut-card">
+            <div class="card-header-row" style="margin-bottom:0; align-items:center;">
+              <div>
+                <h4 class="card-title">ตั้งค่าหัวกระดาษ &amp; โลโก้องค์กร</h4>
+                <p class="card-desc">อัปโหลดโลโก้บริษัท (PNG, JPG, WebP, SVG) ปรับขนาด แฮชแท็ก และสีแถบหัวเรื่องสำหรับ A4, PDF และ Word (.DOCX)</p>
+              </div>
+              <button type="button" class="btn-primary sm" id="btn-admin-open-branding">จัดการโลโก้ / หัวกระดาษ</button>
             </div>
           </div>
 
@@ -1005,6 +1019,75 @@
     </div>
   </div>
 
+  <!-- ==================== CORPORATE BRANDING & LOGO MODAL (v3.1) ==================== -->
+  <div id="branding-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="ตั้งค่าโลโก้และหัวกระดาษองค์กร">
+    <div class="modal-card surface-card lg">
+      <div class="modal-header">
+        <h3>โลโก้ &amp; หัวกระดาษองค์กร</h3>
+        <button type="button" class="icon-btn sm" data-close-modal="branding-modal" aria-label="ปิด">✕</button>
+      </div>
+      <form id="branding-form" class="modal-body">
+        <!-- Live Letterhead Preview -->
+        <div class="brand-preview-wrap">
+          <div class="meta-hint" style="margin-bottom:6px;">ตัวอย่างหัวกระดาษ A4 แบบเรียลไทม์</div>
+          <div id="brand-preview-letterhead" class="brand-preview-letterhead">
+            <div id="brand-preview-logo-slot" class="brand-preview-logo-slot"></div>
+            <div id="brand-preview-hashtag" class="brand-preview-hashtag">#NET ZERO TO SUSTAINABILITY</div>
+          </div>
+          <div id="brand-preview-banner" class="brand-preview-banner">เรื่อง ตัวอย่างหัวข้อบันทึกข้อความองค์กร</div>
+        </div>
+
+        <!-- Logo Upload Dropzone -->
+        <div class="form-group">
+          <label>อัปโหลดโลโก้องค์กร (PNG, JPG, WebP, SVG สูงสุด 5 MB)</label>
+          <div id="brand-logo-dropzone" class="file-dropzone compact" tabindex="0" role="button">
+            <input type="file" id="brand-logo-input" accept=".png,.jpg,.jpeg,.webp,.svg,image/png,image/jpeg,image/webp,image/svg+xml" hidden />
+            <div class="dropzone-title">คลิกเลือกไฟล์โลโก้ หรือลากมาวางที่นี่</div>
+            <div class="dropzone-sub">รองรับ PNG พื้นใส, JPG, WebP, SVG — อัปเดตทันทีทั้ง A4, PDF และ Word (.DOCX)</div>
+          </div>
+          <div class="brand-logo-actions">
+            <span class="meta-hint" id="brand-logo-status">กำลังใช้โลโก้เริ่มต้น Poonphol Group / กุ๊ก</span>
+            <button type="button" class="btn-ghost xs danger-text" id="btn-brand-reset-logo">รีเซ็ตเป็นโลโก้เริ่มต้น</button>
+          </div>
+        </div>
+
+        <div class="branding-fields-grid">
+          <div class="form-group">
+            <label for="brand-height-slider">ขนาดความสูงโลโก้: <span id="brand-height-val" class="mono-text">42px</span></label>
+            <input type="range" id="brand-height-slider" min="24" max="72" step="1" value="42" class="range-slider" />
+          </div>
+          <div class="form-group">
+            <label for="brand-hashtag-input">ข้อความมุมขวา (Hashtag)</label>
+            <input type="text" id="brand-hashtag-input" class="field-input" placeholder="#NET ZERO TO SUSTAINABILITY" />
+          </div>
+          <div class="form-group full-span">
+            <label for="brand-dept-input">ชื่อแผนกเริ่มต้น</label>
+            <input type="text" id="brand-dept-input" class="field-input" placeholder="แผนกพัฒนาดิจิทัลและขับเคลื่อนนวัตกรรมองค์กร" />
+          </div>
+          <div class="form-group">
+            <label for="brand-accent-input">สีเส้นคั่น / แฮชแท็ก</label>
+            <div class="color-input-row">
+              <input type="color" id="brand-accent-picker" value="#007A5E" class="color-swatch" />
+              <input type="text" id="brand-accent-input" class="field-input mono-text" value="#007A5E" maxlength="7" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="brand-banner-input">สีแถบหัวเรื่อง / หัวตาราง</label>
+            <div class="color-input-row">
+              <input type="color" id="brand-banner-picker" value="#D6EEF8" class="color-swatch" />
+              <input type="text" id="brand-banner-input" class="field-input mono-text" value="#D6EEF8" maxlength="7" />
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer-btns">
+          <button type="button" class="btn-ghost sm" data-close-modal="branding-modal">ยกเลิก</button>
+          <button type="submit" class="btn-primary sm" id="btn-brand-save">บันทึกและอัปเดตเอกสารนี้ทันที</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- ==================== CHANGE PASSWORD MODAL ==================== -->
   <div id="password-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
     <div class="modal-card surface-card sm">
@@ -1030,6 +1113,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

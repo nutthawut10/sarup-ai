@@ -1,3 +1,5 @@
+import html as html_lib
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -56,9 +58,7 @@ def now_thai_date_str() -> str:
 PRIMARY_CORPORATE_MEMO_NAME = "บันทึกข้อความองค์กร (Poonphol Group / กุ๊ก)"
 SECONDARY_CORPORATE_REPORT_NAME = "รายงานสรุปการประชุมและผลการดำเนินงาน (Poonphol Group)"
 
-POONPHOL_LETTERHEAD_HTML = (
-    '<div class="corp-letterhead">'
-    '<div class="corp-brand" style="display:flex;align-items:center;gap:10px;">'
+DEFAULT_POONPHOL_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 44" width="218" height="37" aria-label="Poonphol Group | กุ๊ก COOK">'
     '<g transform="translate(2,4)">'
     '<polygon points="18,1 34,10 34,26 18,35 2,26 2,10" fill="none" stroke="#C9A227" stroke-width="2.4"/>'
@@ -72,10 +72,100 @@ POONPHOL_LETTERHEAD_HTML = (
     '<text x="176" y="26" text-anchor="middle" font-family="Prompt, sans-serif" font-size="13.5" font-weight="700" fill="#FFFFFF">กุ๊ก</text>'
     '<text x="210" y="26" font-family="Prompt, sans-serif" font-size="11" font-weight="700" fill="#C81D25" letter-spacing="0.8">COOK</text>'
     '</svg>'
-    '</div>'
-    '<div class="corp-hashtag">#NET ZERO TO SUSTAINABILITY</div>'
-    '</div>'
 )
+
+DEFAULT_BRANDING: dict[str, Any] = {
+    "logo_data_url": "",
+    "logo_height": 42,
+    "hashtag": "#NET ZERO TO SUSTAINABILITY",
+    "department": "แผนกพัฒนาดิจิทัลและขับเคลื่อนนวัตกรรมองค์กร",
+    "accent_color": "#007A5E",
+    "banner_color": "#D6EEF8",
+}
+
+
+def _safe_hex_color(val: Any, default: str) -> str:
+    s = str(val or "").strip()
+    if re.match(r"^#[0-9A-Fa-f]{6}$", s):
+        return s.upper()
+    return default
+
+
+def build_corporate_letterhead_html(branding: Optional[dict[str, Any]] = None) -> str:
+    b = branding or DEFAULT_BRANDING
+    logo_url = str(b.get("logo_data_url") or "").strip()
+    try:
+        logo_h = max(24, min(72, int(b.get("logo_height") or 42)))
+    except (TypeError, ValueError):
+        logo_h = 42
+    accent = _safe_hex_color(b.get("accent_color"), "#007A5E")
+    hashtag = html_lib.escape(str(b.get("hashtag") or "#NET ZERO TO SUSTAINABILITY").strip())
+
+    if logo_url.startswith("data:image/"):
+        safe_src = html_lib.escape(logo_url, quote=True)
+        logo_inner = (
+            f'<img src="{safe_src}" alt="Corporate Logo" class="corp-logo-img" '
+            f'style="height: {logo_h}px; width: auto; max-width: 280px; object-fit: contain;" />'
+        )
+    else:
+        logo_inner = DEFAULT_POONPHOL_SVG
+
+    return (
+        f'<div class="corp-letterhead" contenteditable="false" data-branding="1" '
+        f'style="border-bottom-color: {accent};">'
+        f'<div class="corp-logo-wrap">{logo_inner}</div>'
+        f'<div class="corp-hashtag" style="color: {accent};">{hashtag}</div>'
+        f"</div>"
+    )
+
+
+def apply_branding_to_corporate_html(html_str: str, branding: Optional[dict[str, Any]] = None) -> str:
+    if not html_str:
+        return html_str
+    b = branding or get_branding_settings()
+    new_lh = build_corporate_letterhead_html(b)
+    banner_color = _safe_hex_color(b.get("banner_color"), "#D6EEF8")
+    dept = html_lib.escape(str(b.get("department") or DEFAULT_BRANDING["department"]).strip())
+
+    out = html_str
+    # Replace existing corp-letterhead block cleanly (handles nested divs)
+    lh_match = re.search(r'<div[^>]*class="[^"]*corp-letterhead[^"]*"[^>]*>', out, re.IGNORECASE)
+    if lh_match:
+        start = lh_match.start()
+        depth = 0
+        end = -1
+        for m in re.finditer(r"<div\b|</div>", out[start:], re.IGNORECASE):
+            if m.group(0).lower().startswith("<div"):
+                depth += 1
+            else:
+                depth -= 1
+                if depth == 0:
+                    end = start + m.end()
+                    break
+        if end != -1:
+            out = out[:start] + new_lh + out[end:]
+
+    # Update default department text if present
+    default_dept = DEFAULT_BRANDING["department"]
+    if dept and dept != default_dept and f'<div class="corp-doc-dept">{default_dept}</div>' in out:
+        out = out.replace(
+            f'<div class="corp-doc-dept">{default_dept}</div>',
+            f'<div class="corp-doc-dept">{dept}</div>',
+            1,
+        )
+
+    # Apply banner_color to corp-subject-banner
+    if banner_color != "#D6EEF8":
+        out = re.sub(
+            r'<div class="corp-subject-banner"(?:\s+style="[^"]*")?>',
+            f'<div class="corp-subject-banner" style="background-color: {banner_color};">',
+            out,
+            count=1,
+        )
+    return out
+
+
+POONPHOL_LETTERHEAD_HTML = build_corporate_letterhead_html(DEFAULT_BRANDING)
 
 
 def is_mysql() -> bool:
@@ -615,6 +705,13 @@ def _mysql_ddl() -> list[str]:
             updated_at VARCHAR(32) NOT NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """,
+        """
+        CREATE TABLE IF NOT EXISTS app_settings (
+            setting_key VARCHAR(100) PRIMARY KEY,
+            setting_value LONGTEXT NOT NULL,
+            updated_at DATETIME NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """,
     ]
 
 
@@ -717,6 +814,13 @@ def _sqlite_ddl() -> list[str]:
             updated_at TEXT NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS app_settings (
+            setting_key TEXT PRIMARY KEY,
+            setting_value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
     ]
 
 
@@ -810,6 +914,94 @@ def set_setting(key: str, value: str) -> None:
                 "INSERT INTO system_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)",
                 (key, value, now),
             )
+
+
+def get_app_setting(key: str, default: str = "") -> str:
+    try:
+        with get_db() as db:
+            row = db.fetchone(
+                "SELECT setting_value FROM app_settings WHERE setting_key = ?",
+                (key,),
+            )
+            if row and row.get("setting_value") is not None:
+                return str(row["setting_value"])
+    except Exception:
+        pass
+    return default
+
+
+def set_app_setting(key: str, value: str) -> None:
+    now = now_str()
+    with get_db() as db:
+        existing = db.fetchone(
+            "SELECT setting_key FROM app_settings WHERE setting_key = ?",
+            (key,),
+        )
+        if existing:
+            db.execute(
+                "UPDATE app_settings SET setting_value = ?, updated_at = ? WHERE setting_key = ?",
+                (value, now, key),
+            )
+        else:
+            db.execute(
+                "INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)",
+                (key, value, now),
+            )
+
+
+def get_branding_settings() -> dict[str, Any]:
+    raw: dict[str, str] = {}
+    try:
+        with get_db() as db:
+            rows = db.fetchall(
+                "SELECT setting_key, setting_value FROM app_settings WHERE setting_key LIKE 'brand_%'"
+            )
+        raw = {str(r["setting_key"]): str(r["setting_value"]) for r in rows}
+    except Exception:
+        raw = {}
+
+    logo_data_url = raw.get("brand_logo_data_url", "").strip()
+    try:
+        logo_height = max(24, min(72, int(raw.get("brand_logo_height", DEFAULT_BRANDING["logo_height"]))))
+    except (TypeError, ValueError):
+        logo_height = DEFAULT_BRANDING["logo_height"]
+
+    hashtag = raw.get("brand_hashtag", DEFAULT_BRANDING["hashtag"]).strip() or DEFAULT_BRANDING["hashtag"]
+    department = raw.get("brand_department", DEFAULT_BRANDING["department"]).strip() or DEFAULT_BRANDING["department"]
+    accent_color = _safe_hex_color(raw.get("brand_accent_color"), DEFAULT_BRANDING["accent_color"])
+    banner_color = _safe_hex_color(raw.get("brand_banner_color"), DEFAULT_BRANDING["banner_color"])
+
+    return {
+        "logo_data_url": logo_data_url,
+        "has_custom_logo": bool(logo_data_url.startswith("data:image/")),
+        "logo_height": logo_height,
+        "hashtag": hashtag,
+        "department": department,
+        "accent_color": accent_color,
+        "banner_color": banner_color,
+    }
+
+
+def update_branding_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    if "logo_data_url" in updates and updates["logo_data_url"] is not None:
+        set_app_setting("brand_logo_data_url", str(updates["logo_data_url"]).strip())
+    if "logo_height" in updates and updates["logo_height"] is not None:
+        try:
+            clamped = max(24, min(72, int(updates["logo_height"])))
+        except (TypeError, ValueError):
+            clamped = 42
+        set_app_setting("brand_logo_height", str(clamped))
+    if "hashtag" in updates and updates["hashtag"] is not None:
+        val = str(updates["hashtag"]).strip()[:120]
+        set_app_setting("brand_hashtag", val or DEFAULT_BRANDING["hashtag"])
+    if "department" in updates and updates["department"] is not None:
+        val = str(updates["department"]).strip()[:200]
+        set_app_setting("brand_department", val or DEFAULT_BRANDING["department"])
+    if "accent_color" in updates and updates["accent_color"] is not None:
+        set_app_setting("brand_accent_color", _safe_hex_color(updates["accent_color"], DEFAULT_BRANDING["accent_color"]))
+    if "banner_color" in updates and updates["banner_color"] is not None:
+        set_app_setting("brand_banner_color", _safe_hex_color(updates["banner_color"], DEFAULT_BRANDING["banner_color"]))
+    return get_branding_settings()
 
 
 def log_system_event(

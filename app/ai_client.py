@@ -1,3 +1,4 @@
+import base64
 import html as html_lib
 import io
 import json
@@ -15,7 +16,7 @@ from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
-from docx.shared import Mm, Pt, RGBColor
+from docx.shared import Inches, Mm, Pt, RGBColor
 from docx.table import Table as DocxTable
 from docx.text.paragraph import Paragraph as DocxParagraph
 from pypdf import PdfReader
@@ -25,7 +26,10 @@ from app.database import (
     POONPHOL_LETTERHEAD_HTML,
     PRIMARY_CORPORATE_MEMO_NAME,
     SECONDARY_CORPORATE_REPORT_NAME,
+    apply_branding_to_corporate_html,
+    build_corporate_letterhead_html,
     get_all_settings,
+    get_branding_settings,
     now_thai_date_str,
 )
 
@@ -104,12 +108,15 @@ def ensure_poonphol_structure(
     author: str = "",
     date_th: Optional[str] = None,
     is_dual_sign: bool = False,
+    branding: Optional[dict[str, Any]] = None,
 ) -> str:
     """Guarantee Poonphol corporate letterhead, Thai BE date, subject banner, and signature block."""
     out = (html_str or "").strip()
+    b = branding or get_branding_settings()
     dt_th = date_th or now_thai_date_str()
     author_clean = html_lib.escape((author or "ผู้จัดทำเอกสาร").strip())
     title_clean = html_lib.escape((title or "บันทึกข้อความ").strip())
+    banner_color = str(b.get("banner_color") or "#D6EEF8").strip()
 
     # Replace any leftover template placeholders
     out = out.replace("{{date_th}}", dt_th)
@@ -117,17 +124,20 @@ def ensure_poonphol_structure(
     out = out.replace("{{author}}", author_clean)
     out = out.replace("{{title}}", title_clean)
 
-    # Prepend letterhead if LLM stripped it
+    # Prepend letterhead if LLM stripped it, or refresh existing letterhead with latest branding
     if "corp-letterhead" not in out:
-        prefix_parts = [POONPHOL_LETTERHEAD_HTML]
+        prefix_parts = [build_corporate_letterhead_html(b)]
         if "corp-doc-title" not in out:
             doc_heading = "รายงานสรุปการประชุมและผลการดำเนินงาน" if is_dual_sign else "บันทึก"
             prefix_parts.append(f'<div class="corp-doc-title">{doc_heading}</div>')
         if "corp-date" not in out:
             prefix_parts.append(f'<div class="corp-date">วันที่ {dt_th}</div>')
         if "corp-subject-banner" not in out:
-            prefix_parts.append(f'<div class="corp-subject-banner">เรื่อง {title_clean}</div>')
+            style_attr = f' style="background-color: {banner_color};"' if banner_color.upper() != "#D6EEF8" else ""
+            prefix_parts.append(f'<div class="corp-subject-banner"{style_attr}>เรื่อง {title_clean}</div>')
         out = "\n".join(prefix_parts) + "\n" + out
+    else:
+        out = apply_branding_to_corporate_html(out, branding=b)
 
     # Ensure signature block exists
     if "corp-sign-block" not in out and "corp-sign-dual" not in out:
@@ -1164,7 +1174,63 @@ def _set_table_borders(table: Any, border_color: str = "94A3B8", sz: str = "4", 
     tbl_pr.append(borders)
 
 
-def _add_corporate_letterhead_docx(doc: DocxDocument) -> None:
+def _hex_to_rgb_tuple(hex_color: str, fallback: tuple[int, int, int] = (0x00, 0x7A, 0x5E)) -> tuple[int, int, int]:
+    s = (hex_color or "").strip().lstrip("#")
+    if len(s) == 6 and re.match(r"^[0-9A-Fa-f]{6}$", s):
+        return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    return fallback
+
+
+def _decode_raster_logo_stream(data_url: str) -> Optional[io.BytesIO]:
+    m = re.match(r"^data:image/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$", (data_url or "").strip(), re.IGNORECASE)
+    if not m:
+        return None
+    fmt = m.group(1).lower()
+    try:
+        raw_bytes = base64.b64decode(m.group(2))
+    except Exception:
+        return None
+    if not raw_bytes:
+        return None
+    if fmt == "webp":
+        try:
+            from PIL import Image  # type: ignore
+
+            img = Image.open(io.BytesIO(raw_bytes))
+            out_buf = io.BytesIO()
+            img.save(out_buf, format="PNG")
+            out_buf.seek(0)
+            return out_buf
+        except Exception:
+            return None
+    return io.BytesIO(raw_bytes)
+
+
+def _add_corporate_letterhead_docx(
+    doc: DocxDocument,
+    branding: Optional[dict[str, Any]] = None,
+    html_str: str = "",
+) -> None:
+    b = branding or {}
+    accent_hex = str(b.get("accent_color") or "#007A5E").strip().lstrip("#")
+    if not re.match(r"^[0-9A-Fa-f]{6}$", accent_hex):
+        accent_hex = "007A5E"
+    hashtag = str(b.get("hashtag") or "#NET ZERO TO SUSTAINABILITY").strip()
+    try:
+        logo_height = max(24, min(72, int(b.get("logo_height") or 42)))
+    except (TypeError, ValueError):
+        logo_height = 42
+
+    logo_data_url = str(b.get("logo_data_url") or "").strip()
+    if not logo_data_url and html_str:
+        img_m = re.search(
+            r'<img[^>]*class="[^"]*corp-logo-img[^"]*"[^>]*src="(data:image/[^"]+)"',
+            html_str,
+            re.IGNORECASE,
+        )
+        if img_m:
+            logo_data_url = html_lib.unescape(img_m.group(1))
+
     tbl = doc.add_table(rows=1, cols=2)
     tbl.autofit = True
     tbl_pr = tbl._tbl.tblPr
@@ -1173,7 +1239,7 @@ def _add_corporate_letterhead_docx(doc: DocxDocument) -> None:
             f'<w:tblBorders {nsdecls("w")}>'
             '<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
             '<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
-            '<w:bottom w:val="single" w:sz="12" w:space="0" w:color="007A5E"/>'
+            f'<w:bottom w:val="single" w:sz="12" w:space="0" w:color="{accent_hex}"/>'
             '<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
             '<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
             '<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
@@ -1181,36 +1247,48 @@ def _add_corporate_letterhead_docx(doc: DocxDocument) -> None:
         )
     )
     left_p = tbl.cell(0, 0).paragraphs[0]
-    r1 = left_p.add_run("Poonphol")
-    r1.bold = True
-    r1.font.name = "Prompt"
-    r1.font.size = Pt(14)
-    r1.font.color.rgb = RGBColor(0x0E, 0x6B, 0x47)
+    img_stream = _decode_raster_logo_stream(logo_data_url) if logo_data_url else None
+    embedded_image = False
+    if img_stream is not None:
+        try:
+            pic_run = left_p.add_run()
+            pic_run.add_picture(img_stream, height=Inches(max(0.32, min(0.75, logo_height / 96.0))))
+            embedded_image = True
+        except Exception:
+            embedded_image = False
 
-    r2 = left_p.add_run(" group")
-    r2.bold = True
-    r2.font.name = "Prompt"
-    r2.font.size = Pt(11)
-    r2.font.color.rgb = RGBColor(0xC9, 0xA2, 0x27)
+    if not embedded_image:
+        r1 = left_p.add_run("Poonphol")
+        r1.bold = True
+        r1.font.name = "Prompt"
+        r1.font.size = Pt(14)
+        r1.font.color.rgb = RGBColor(0x0E, 0x6B, 0x47)
 
-    r_sep = left_p.add_run("  |  ")
-    r_sep.font.name = "Prompt"
-    r_sep.font.size = Pt(11)
-    r_sep.font.color.rgb = RGBColor(0xA1, 0xA1, 0xAA)
+        r2 = left_p.add_run(" group")
+        r2.bold = True
+        r2.font.name = "Prompt"
+        r2.font.size = Pt(11)
+        r2.font.color.rgb = RGBColor(0xC9, 0xA2, 0x27)
 
-    r3 = left_p.add_run("กุ๊ก COOK")
-    r3.bold = True
-    r3.font.name = "Prompt"
-    r3.font.size = Pt(13)
-    r3.font.color.rgb = RGBColor(0xC8, 0x1D, 0x25)
+        r_sep = left_p.add_run("  |  ")
+        r_sep.font.name = "Prompt"
+        r_sep.font.size = Pt(11)
+        r_sep.font.color.rgb = RGBColor(0xA1, 0xA1, 0xAA)
+
+        r3 = left_p.add_run("กุ๊ก COOK")
+        r3.bold = True
+        r3.font.name = "Prompt"
+        r3.font.size = Pt(13)
+        r3.font.color.rgb = RGBColor(0xC8, 0x1D, 0x25)
 
     right_p = tbl.cell(0, 1).paragraphs[0]
     right_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    r4 = right_p.add_run("#NET ZERO TO SUSTAINABILITY")
+    r4 = right_p.add_run(hashtag)
     r4.bold = True
     r4.font.name = "Prompt"
     r4.font.size = Pt(10)
-    r4.font.color.rgb = RGBColor(0x00, 0x7A, 0x5E)
+    rr, gg, bb = _hex_to_rgb_tuple(accent_hex)
+    r4.font.color.rgb = RGBColor(rr, gg, bb)
 
     spacer = doc.add_paragraph()
     spacer.paragraph_format.space_before = Pt(0)
@@ -1218,10 +1296,11 @@ def _add_corporate_letterhead_docx(doc: DocxDocument) -> None:
 
 
 class _HtmlToDocxBuilder(HTMLParser):
-    def __init__(self, doc: DocxDocument, is_corporate: bool = False) -> None:
+    def __init__(self, doc: DocxDocument, is_corporate: bool = False, banner_hex: str = "D6EEF8") -> None:
         super().__init__()
         self.doc = doc
         self.is_corporate = is_corporate
+        self.banner_hex = banner_hex if re.match(r"^[0-9A-Fa-f]{6}$", banner_hex or "") else "D6EEF8"
         self.current_para: Any = None
         self.bold = False
         self.italic = False
@@ -1392,7 +1471,7 @@ class _HtmlToDocxBuilder(HTMLParser):
                     btbl = self.doc.add_table(rows=1, cols=1)
                     _set_table_borders(btbl, border_color="93C5E2", sz="4", none=False)
                     cell = btbl.cell(0, 0)
-                    _set_cell_shading(cell, "D6EEF8")
+                    _set_cell_shading(cell, self.banner_hex)
                     bp = cell.paragraphs[0]
                     bp.alignment = WD_ALIGN_PARAGRAPH.CENTER
                     brun = bp.add_run(banner_text)
@@ -1492,7 +1571,7 @@ class _HtmlToDocxBuilder(HTMLParser):
                         elif is_th or (not is_meta and r_idx == 0 and any(x[0] for x in row)):
                             run.bold = True
                             if self.is_corporate or "corp-table" in self.table_class:
-                                _set_cell_shading(cell, "D6EEF8")
+                                _set_cell_shading(cell, self.banner_hex)
                             else:
                                 _set_cell_shading(cell, "F4F4F5")
                         elif row_fill:
@@ -1524,7 +1603,12 @@ class _HtmlToDocxBuilder(HTMLParser):
         run.font.name = "Prompt"
 
 
-def html_to_docx_bytes(title: str, html_str: str, page_orientation: str = "portrait") -> bytes:
+def html_to_docx_bytes(
+    title: str,
+    html_str: str,
+    page_orientation: str = "portrait",
+    branding: Optional[dict[str, Any]] = None,
+) -> bytes:
     doc = DocxDocument()
 
     section = doc.sections[0]
@@ -1546,13 +1630,15 @@ def html_to_docx_bytes(title: str, html_str: str, page_orientation: str = "portr
     normal_style.font.size = Pt(11)
 
     raw_html = html_str or ""
+    b = branding or {}
+    banner_hex = str(b.get("banner_color") or "#D6EEF8").strip().lstrip("#")
     is_corp = ("corp-letterhead" in raw_html) or ("NET ZERO TO SUSTAINABILITY" in raw_html)
     if is_corp:
-        _add_corporate_letterhead_docx(doc)
+        _add_corporate_letterhead_docx(doc, branding=b, html_str=raw_html)
     elif not re.search(r"<h1\b", raw_html, re.IGNORECASE) and title:
         doc.add_heading(title, level=1)
 
-    builder = _HtmlToDocxBuilder(doc, is_corporate=is_corp)
+    builder = _HtmlToDocxBuilder(doc, is_corporate=is_corp, banner_hex=banner_hex)
     builder.feed(raw_html)
 
     buf = io.BytesIO()

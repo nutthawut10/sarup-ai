@@ -1,3 +1,4 @@
+import base64
 import html as html_lib
 import re
 import secrets
@@ -37,8 +38,10 @@ from app.config import APP_VERSION, COOKIE_NAME
 from app.database import (
     PRIMARY_CORPORATE_MEMO_NAME,
     SECONDARY_CORPORATE_REPORT_NAME,
+    apply_branding_to_corporate_html,
     check_db_health,
     get_all_settings,
+    get_branding_settings,
     get_db,
     init_db,
     log_system_event,
@@ -46,6 +49,7 @@ from app.database import (
     now_str,
     now_thai_date_str,
     set_setting,
+    update_branding_settings,
 )
 from app.security import (
     clear_auth_cookie,
@@ -171,6 +175,14 @@ class AdminSettingsPatchPayload(BaseModel):
     prompt_bullets: Optional[str] = None
     prompt_meeting: Optional[str] = None
     prompt_custom: Optional[str] = None
+
+
+class BrandingUpdatePayload(BaseModel):
+    logo_height: Optional[int] = Field(None, ge=24, le=72)
+    hashtag: Optional[str] = Field(None, max_length=120)
+    department: Optional[str] = Field(None, max_length=200)
+    accent_color: Optional[str] = Field(None, max_length=16)
+    banner_color: Optional[str] = Field(None, max_length=16)
 
 
 # ---------------------------------------------------------------------------
@@ -312,6 +324,92 @@ async def api_health():
             "ai_gateway": ai_check,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Corporate Branding & Logo Upload Endpoints
+# ---------------------------------------------------------------------------
+MAX_LOGO_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
+def _validate_and_encode_logo(filename: str, data: bytes) -> str:
+    if not data:
+        raise ValueError("ไฟล์โลโก้ว่างเปล่า")
+    if len(data) > MAX_LOGO_BYTES:
+        raise ValueError("ขนาดไฟล์โลโก้ต้องไม่เกิน 5 MB")
+
+    ext = Path(filename or "").suffix.lower()
+    if ext == ".png":
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("ไฟล์ .png ไม่ถูกต้อง (magic bytes ไม่ตรง)")
+        mime = "image/png"
+    elif ext in (".jpg", ".jpeg"):
+        if not data.startswith(b"\xff\xd8\xff"):
+            raise ValueError("ไฟล์ .jpg/.jpeg ไม่ถูกต้อง")
+        mime = "image/jpeg"
+    elif ext == ".webp":
+        if not (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+            raise ValueError("ไฟล์ .webp ไม่ถูกต้อง")
+        mime = "image/webp"
+    elif ext == ".svg":
+        svg_text = data.decode("utf-8", errors="ignore")
+        if "<svg" not in svg_text.lower():
+            raise ValueError("ไฟล์ .svg ไม่ถูกต้อง")
+        # Sanitize potentially unsafe tags/handlers in SVG
+        svg_clean = re.sub(r"(?is)<script.*?>.*?</script>", "", svg_text)
+        svg_clean = re.sub(r"(?i)\son\w+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", "", svg_clean)
+        svg_clean = re.sub(r"(?i)javascript:", "", svg_clean)
+        data = svg_clean.encode("utf-8")
+        mime = "image/svg+xml"
+    else:
+        raise ValueError("รองรับเฉพาะไฟล์โลโก้ .png, .jpg, .jpeg, .webp และ .svg เท่านั้น")
+
+    b64 = base64.b64encode(data).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+@app.get("/api/branding")
+def api_get_branding():
+    return {"ok": True, "branding": get_branding_settings()}
+
+
+@app.post("/api/branding/logo")
+async def api_upload_branding_logo(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "read"):
+        raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์โลโก้ (PNG, JPG, WebP, SVG)")
+
+    filename = getattr(upload, "filename", "") or "logo.png"
+    data = await upload.read()
+    try:
+        data_url = _validate_and_encode_logo(filename, data)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+    branding = update_branding_settings({"logo_data_url": data_url})
+    log_system_event(user["id"], "branding.logo.upload", 200, details=f"file={filename} bytes={len(data)}")
+    return {"ok": True, "branding": branding}
+
+
+@app.delete("/api/branding/logo")
+def api_delete_branding_logo(user: dict[str, Any] = Depends(get_current_user)):
+    branding = update_branding_settings({"logo_data_url": ""})
+    log_system_event(user["id"], "branding.logo.reset", 200, details="Reset to default Poonphol SVG")
+    return {"ok": True, "branding": branding}
+
+
+@app.put("/api/branding")
+def api_update_branding(
+    payload: BrandingUpdatePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    branding = update_branding_settings(payload.model_dump(exclude_none=True))
+    log_system_event(user["id"], "branding.update", 200, details=f"height={branding['logo_height']} accent={branding['accent_color']}")
+    return {"ok": True, "branding": branding}
 
 
 # ---------------------------------------------------------------------------
@@ -644,6 +742,7 @@ async def api_summarize(
             author=author_name,
             date_th=date_th,
             is_dual_sign=is_dual_sign,
+            branding=get_branding_settings(),
         )
     summary_text = html_to_plain_text(summary_html)
     ai_latency_ms = ai_res["latency_ms"]
@@ -970,7 +1069,11 @@ def api_update_document(
         if not existing:
             raise HTTPException(status_code=404, detail="ไม่พบเอกสาร")
 
-        new_title = payload.title.strip() if payload.title is not None else existing["title"]
+        new_title = (
+            (payload.title.strip() or "เอกสารไม่มีชื่อ")
+            if payload.title is not None
+            else (existing["title"] or "เอกสารไม่มีชื่อ")
+        )
         new_html = payload.content_html if payload.content_html is not None else existing["content_html"]
         new_text = html_to_plain_text(new_html)
         new_tags = payload.tags if payload.tags is not None else existing["tags"]
@@ -1061,8 +1164,8 @@ async def api_verify_document(
         source_text = (job.get("transcript_text") or "").strip() or (job.get("input_preview") or "").strip()
 
     doc_text = (doc.get("content_text") or "").strip() or html_to_plain_text(doc.get("content_html") or "")
-    if not doc_text:
-        raise HTTPException(status_code=400, detail="เอกสารยังไม่มีเนื้อหาให้ตรวจสอบ")
+    if len(doc_text) < 5:
+        raise HTTPException(status_code=400, detail="เอกสารยังไม่มีเนื้อหาเพียงพอสำหรับตรวจสอบความถูกต้อง")
 
     try:
         res = await verify_summary_quality(
@@ -1110,6 +1213,10 @@ async def api_refine_document(
     source_text = (payload.source_text or "").strip()
     if not source_text and job:
         source_text = (job.get("transcript_text") or "").strip() or (job.get("input_preview") or "").strip()
+
+    current_text = (doc.get("content_text") or "").strip() or html_to_plain_text(doc.get("content_html") or "")
+    if len(current_text) < 5 and not source_text:
+        raise HTTPException(status_code=400, detail="เอกสารยังไม่มีเนื้อหาเพียงพอสำหรับปรับปรุง")
 
     try:
         refined = await refine_document_with_findings(
@@ -1413,6 +1520,17 @@ def page_public_share(token: str):
       margin-bottom: 14px;
       border-bottom: 2px solid #007A5E;
     }}
+    .a4-paper .corp-logo-wrap {{
+      display: flex;
+      align-items: center;
+    }}
+    .a4-paper .corp-logo-img {{
+      height: 42px;
+      width: auto;
+      max-width: 280px;
+      object-fit: contain;
+      display: block;
+    }}
     .a4-paper .corp-hashtag {{
       color: #007A5E;
       font-weight: 700;
@@ -1554,6 +1672,7 @@ def api_export_docx(
         doc.get("title") or "Sarup Document",
         doc.get("content_html") or "",
         page_orientation=doc.get("page_orientation") or "portrait",
+        branding=get_branding_settings(),
     )
     filename = _safe_filename(doc.get("title") or "document", "docx")
     log_system_event(user["id"], "doc.export.docx", 200, details=f"doc_id={doc_id}")
@@ -1613,10 +1732,13 @@ def api_list_templates(user: dict[str, Any] = Depends(get_current_user)):
         return (rank, 0 if bool(r.get("is_global", 0)) else 1, int(r.get("id") or 0))
 
     rows.sort(key=_template_sort_key)
+    branding = get_branding_settings()
     for idx, r in enumerate(rows):
         r["is_global"] = bool(r.get("is_global", 0))
         r["is_primary"] = (idx == 0 and str(r.get("name") or "").startswith("บันทึกข้อความองค์กร (Poonphol Group"))
-    return {"ok": True, "templates": rows, "date_th": now_thai_date_str()}
+        if is_poonphol_template(r.get("name"), r.get("content_html")):
+            r["content_html"] = apply_branding_to_corporate_html(r.get("content_html") or "", branding=branding)
+    return {"ok": True, "templates": rows, "date_th": now_thai_date_str(), "branding": branding}
 
 
 @app.post("/api/templates")
@@ -1700,6 +1822,8 @@ def api_delete_template(
         tpl = db.fetchone("SELECT * FROM templates WHERE id = ?", (template_id,))
         if not tpl:
             raise HTTPException(status_code=404, detail="ไม่พบเทมเพลต")
+        if bool(tpl.get("is_global", 0)) and user.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="ไม่สามารถลบเทมเพลตมาตรฐานของระบบได้")
         if user.get("role") != "admin" and tpl.get("created_by") != user["id"]:
             raise HTTPException(status_code=403, detail="คุณไม่มีสิทธิ์ลบเทมเพลตนี้")
         db.execute("DELETE FROM templates WHERE id = ?", (template_id,))
