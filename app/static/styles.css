@@ -1455,6 +1455,8 @@ body.focus-mode .editor-toolbar { top: 10px; max-width: 880px; margin: 0 auto 12
   font-weight: 600;
   background: var(--bg-subtle);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-pill.ok { background: var(--ok-soft); color: var(--ok); }

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import html as html_lib
 import io
@@ -371,20 +372,33 @@ async def call_ai_chat(
 
     # Direct Groq Cloud routing when ai_provider == "groq" and groq_api_key is configured
     if cfg.get("ai_provider") == "groq" and cfg.get("groq_api_key"):
-        groq_model = (model or cfg.get("groq_llm_model") or "llama-3.3-70b-versatile").strip()
+        groq_model = (model or cfg.get("groq_llm_model") or "openai/gpt-oss-120b").strip()
         if groq_model.lower() in ("qwen2.5:7b", "qwen2.5-7b", "qwen2.5:1.5b"):
-            groq_model = cfg.get("groq_llm_model") or "llama-3.3-70b-versatile"
+            groq_model = cfg.get("groq_llm_model") or "openai/gpt-oss-120b"
         groq_headers = _auth_headers(cfg["groq_api_key"])
-        try:
-            content, latency_ms = await _post_chat_to(GROQ_API_BASE, groq_headers, groq_model)
-            return {
-                "content": content,
-                "model_used": f"groq/{groq_model}",
-                "latency_ms": latency_ms,
-            }
-        except Exception:
-            # Automatically fall back to ai.nutthawut.dev if direct Groq fails
-            pass
+        # Try primary Groq model, then alternate Groq model buckets on 429 rate-limit before falling back to Colab GPU
+        groq_candidates = [groq_model]
+        for alt in ("qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+            if alt not in groq_candidates:
+                groq_candidates.append(alt)
+        for gm in groq_candidates:
+            try:
+                content, latency_ms = await _post_chat_to(GROQ_API_BASE, groq_headers, gm)
+                return {
+                    "content": content,
+                    "model_used": f"groq/{gm}",
+                    "latency_ms": latency_ms,
+                }
+            except httpx.HTTPStatusError as h_exc:
+                if h_exc.response is not None and h_exc.response.status_code == 429:
+                    await asyncio.sleep(1.2)
+                    continue
+                break
+            except Exception:
+                break
+        # Automatically fall back to ai.nutthawut.dev (Colab GPU qwen2.5:7b) if all Groq buckets hit 429/error!
+        if target_model.lower().startswith(("openai/", "qwen/", "llama-3.", "groq/")):
+            target_model = cfg.get("gateway_model") or "qwen2.5:7b"
 
     async def _post_chat(model_name: str) -> tuple[str, float]:
         return await _post_chat_to(base_url, headers, model_name)
@@ -629,7 +643,7 @@ async def smart_summarize_text(
         res["content"] = sanitize_thai_llm_output(res["content"])
         return res
 
-    chunks = _chunk_text(cleaned, chunk_size=6000, overlap=250, max_chunks=16)
+    chunks = _chunk_text(cleaned, chunk_size=10000, overlap=300, max_chunks=12)
     extracted_notes: list[str] = []
     total_latency = 0.0
     model_used = model or ""
@@ -642,6 +656,8 @@ async def smart_summarize_text(
         "ห้ามมีตัวอักษรภาษาจีน (CJK) หากช่วงใดเป็นเสียงรบกวนหรือคำซ้ำที่จับใจความไม่ได้ให้ข้ามไปทันที"
     )
     for idx, ch in enumerate(chunks, start=1):
+        if idx > 1:
+            await asyncio.sleep(1.5)
         res = await call_ai_chat(
             [
                 {"role": "system", "content": chunk_sys},
