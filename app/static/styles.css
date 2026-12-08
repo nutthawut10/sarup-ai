@@ -2103,8 +2103,18 @@ table.corp-table td {
   /* Admin Tabs & Branding Shortcut Card */
   .admin-tabs { max-width: 100%; }
   .admin-tabs .seg-btn { font-size: 0.72rem; padding: 6px 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .branding-shortcut-card .health-section-header { flex-direction: column; align-items: stretch; gap: 10px; }
-  .branding-shortcut-card .health-section-header button { width: 100%; justify-content: center; }
+  .branding-shortcut-card .card-header-row,
+  .branding-shortcut-card .health-section-header {
+    flex-direction: column;
+    align-items: stretch !important;
+    gap: 10px;
+  }
+  .branding-shortcut-card .card-header-row button,
+  .branding-shortcut-card .health-section-header button {
+    width: 100%;
+    justify-content: center;
+    white-space: nowrap;
+  }
 
   /* Modal Footer on narrow screens */
   .modal-overlay { padding: 10px; }
