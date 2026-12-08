@@ -435,14 +435,137 @@ async def call_ai_chat(
 
 
 PPG_CONTEXT_MEETING_RULES = (
-    "รูปแบบรายงานบันทึกการประชุมองค์กร (PPG — Poonphol Group / กุ๊ก) แบบละเอียดใช้งานได้จริง:\n"
-    "1. เริ่มต้นด้วยกล่องสรุปผู้บริหารสั้นๆ (<div class=\"corp-exec-box\"><strong>สาระสำคัญสำหรับผู้บริหาร (Executive Highlights)</strong><ul>...</ul></div>) 3–5 ข้อหลักที่จับประเด็นได้ทันที\n"
-    "2. จัดแบ่งหัวข้อเนื้อหาหลัก (<h2>1. ...</h2>, <h2>2. ...</h2>, ...) **ตามหัวข้อและบริบทจริงที่พูดคุยในต้นฉบับเท่านั้น** — ห้ามบังคับสร้างหัวข้อเทมเพลตที่ไม่ได้พูดถึง และห้ามใส่ข้อความตัวอย่าง\n"
-    "3. ในแต่ละหัวข้อให้เขียนอธิบายอย่างละเอียด ครบถ้วนทุกตัวเลข วันที่ ราคา ปริมาณ ชื่อโครงการ หน่วยงาน ข้อดี/ข้อจำกัด ประเด็นปัญหา และแนวทางแก้ไขที่ปรากฏจริง\n"
-    "4. หากมีข้อมูลเปรียบเทียบ ตัวเลข หรือรายการงานที่ต้องดำเนินการ (Action Items / มติที่ประชุม) ให้จัดทำเป็นตาราง HTML สะอาด (<table class=\"corp-table\"><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table>) ที่มีคอลัมน์ชัดเจน เช่น ลำดับ | ประเด็น / งานที่ต้องดำเนินการ | ผู้รับผิดชอบ | กำหนดเวลา | หมายเหตุ\n"
-    "5. ใช้ภาษาไทยทางการองค์กรที่สละสลวย เป็นธรรมชาติเหมือนเลขานุการ/นักวิเคราะห์อาวุโสเขียนรายงานส่งผู้บริหารจริง ไม่มีอีโมจิ ไม่มีคำสำนวนแชทบอท (ไม่ต้องสร้างหัวกระดาษโลโก้หรือบล็อกลายเซ็นเอง เพราะระบบจะห่อหุ้มหัวกระดาษ PPG และบล็อกลงนามให้อัตโนมัติ)\n"
-    "6. ส่งคืนเป็น HTML สะอาด (ไม่ใส่แท็ก <html>, <head>, <body> และไม่ใส่ ```html)"
+    "รูปแบบรายงานบันทึกการประชุมองค์กร (PPG — Poonphol Group / กุ๊ก) ระดับผู้บริหาร ที่พร้อมนำไปพิมพ์/ส่งงานได้จริงทันที:\n"
+    "1. **สรุปผู้บริหาร (Executive Highlights):** เริ่มด้วย <div class=\"corp-exec-box\"><strong>สาระสำคัญสำหรับผู้บริหาร (Executive Highlights)</strong><ul>...</ul></div> 3–5 ข้อที่คมชัด อ่านจบใน 30 วินาทีแล้วเข้าใจภาพรวมทั้งหมด\n"
+    "2. **เลือกเครื่องมือสื่อสารที่เหมาะสมที่สุดเองอย่างชาญฉลาด (Smart Visual Presentation):**\n"
+    "   - **การ์ดตัวเลขสำคัญ (KPI Strip):** หากในเนื้อหามีตัวเลขเด่น 2–4 ค่า (เช่น ต้นทุน ประหยัด % เป้าหมาย งบประมาณ) ให้สร้างบล็อก:\n"
+    "     <div class=\"corp-kpi-row\"><div class=\"corp-kpi-card\"><div class=\"corp-kpi-val\">15%</div><div class=\"corp-kpi-lbl\">เป้าหมายลดต้นทุน</div></div>...</div>\n"
+    "   - **กราฟเปรียบเทียบอัตโนมัติ (Auto SVG Chart):** หากมีข้อมูลตัวเลขเปรียบเทียบตั้งแต่ 2–8 รายการ (เช่น ก่อน vs หลัง, เปรียบเทียบต้นทุน/ปริมาณ/ความชื้น/เปอร์เซ็นต์แต่ละทางเลือก) ให้แทรกแท็กข้อมูลกราฟ JSON (ระบบจะแปลงเป็นกราฟ SVG คมชัดให้อัตโนมัติ):\n"
+    "     <div class=\"corp-chart\" data-chart='{\"type\":\"hbar\",\"title\":\"ชื่อกราฟภาษาไทย\",\"unit\":\"หน่วย เช่น ลบ./เดือน หรือ %\",\"items\":[{\"label\":\"รายการ 1\",\"value\":2.4},{\"label\":\"รายการ 2\",\"value\":2.04}]}'></div>\n"
+    "     (ใช้ type \"hbar\" สำหรับเปรียบเทียบแนวนอนชื่อยาว หรือ \"bar\" สำหรับกราฟแท่งแนวตั้ง — ใส่เฉพาะตัวเลขจริงจากต้นฉบับเท่านั้น ห้ามเมคตัวเลข)\n"
+    "   - **ตารางเปรียบเทียบ / Action Items:** ใช้ <table class=\"corp-table\"><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table> สำหรับเปรียบเทียบทางเลือก สเปก ข้อดี/ข้อเสีย หรือตารางแผนงาน (ลำดับ | ประเด็น / งานที่ต้องดำเนินการ | ผู้รับผิดชอบ | กำหนดเวลา | สถานะ)\n"
+    "3. **การจัดหัวข้อและภาษาที่เป็นธรรมชาติเหมือนคนทำงานมืออาชีพเขียนจริง:**\n"
+    "   - จัดหัวข้อ (<h2>1. ...</h2>, <h2>2. ...</h2>, ...) **ตามลำดับและบริบทจริงที่พูดคุยในต้นฉบับ** — ห้ามบังคับสร้างหัวข้อที่ไม่ได้พูดถึง\n"
+    "   - เขียนเป็นย่อหน้าภาษาไทยที่ลื่นไหล เชื่อมโยงเหตุและผลได้ชัดเจน สลับกับข้อย่อยมีคำนำตัวหนา (เช่น <strong>ประเด็นปัญหา:</strong>, <strong>ข้อสรุป:</strong>) เพื่อให้อ่านง่ายและครบทุกสาระสำคัญ เก็บตัวเลข ชื่อคน หน่วยงาน และเงื่อนไขครบถ้วน\n"
+    "   - ห้ามใช้อีโมจิ ห้ามใช้สำนวนแชทบอท (ไม่ต้องสร้างหัวกระดาษโลโก้หรือบล็อกลายเซ็นเอง ระบบจะประกอบหัวกระดาษ PPG และบล็อกลงนามให้อัตโนมัติ)\n"
+    "4. ส่งคืนเป็น HTML สะอาดเท่านั้น (ไม่ใส่ <html>, <head>, <body> และไม่ใส่ ```html)"
 )
+
+
+def _render_single_chart_svg(spec: dict[str, Any]) -> str:
+    """Render a clean, print-exact Poonphol-styled inline SVG chart from LLM JSON spec."""
+    items = spec.get("items") or []
+    if not isinstance(items, list) or len(items) < 2:
+        return ""
+    parsed_items: list[tuple[str, float]] = []
+    for it in items[:8]:
+        if not isinstance(it, dict):
+            continue
+        lbl = str(it.get("label") or "").strip()
+        try:
+            val = float(str(it.get("value")).replace(",", "").replace("%", "").strip())
+        except Exception:
+            continue
+        if lbl:
+            parsed_items.append((lbl[:36], val))
+    if len(parsed_items) < 2:
+        return ""
+
+    title = html_lib.escape(str(spec.get("title") or "แผนภูมิเปรียบเทียบข้อมูล").strip())
+    unit = html_lib.escape(str(spec.get("unit") or "").strip())
+    ctype = str(spec.get("type") or "hbar").strip().lower()
+    palette = ["#007A5E", "#0284C7", "#C9A227", "#0F766E", "#2563EB", "#D97706", "#059669", "#4F46E5"]
+    max_val = max((abs(v) for _, v in parsed_items), default=1.0) or 1.0
+
+    def _fmt_num(v: float) -> str:
+        return f"{int(v):,}" if float(v).is_integer() else f"{v:,.2f}".rstrip("0").rstrip(".")
+
+    if ctype == "bar" and len(parsed_items) <= 6:
+        width = 620
+        height = 240
+        pad_l, pad_r, pad_t, pad_b = 34, 24, 34, 48
+        plot_w = width - pad_l - pad_r
+        plot_h = height - pad_t - pad_b
+        n = len(parsed_items)
+        slot = plot_w / n
+        bar_w = min(64, slot * 0.56)
+        bars_svg = []
+        base_y = pad_t + plot_h
+        bars_svg.append(f'<line x1="{pad_l}" y1="{base_y}" x2="{width - pad_r}" y2="{base_y}" stroke="#CBD5E1" stroke-width="1"/>')
+        for idx, (lbl, val) in enumerate(parsed_items):
+            bh = max(4.0, (max(0.0, val) / max_val) * (plot_h - 14))
+            x = pad_l + idx * slot + (slot - bar_w) / 2
+            y = base_y - bh
+            col = palette[idx % len(palette)]
+            val_txt = html_lib.escape(f"{_fmt_num(val)}{(' ' + unit) if unit and len(unit) <= 6 else ''}")
+            short_lbl = html_lib.escape(lbl[:16] + ("…" if len(lbl) > 16 else ""))
+            bars_svg.append(
+                f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="4" fill="{col}"/>'
+                f'<text x="{x + bar_w / 2:.1f}" y="{y - 6:.1f}" text-anchor="middle" font-family="Prompt, sans-serif" font-size="11" font-weight="600" fill="#18181B">{val_txt}</text>'
+                f'<text x="{x + bar_w / 2:.1f}" y="{base_y + 18:.1f}" text-anchor="middle" font-family="Prompt, sans-serif" font-size="10.5" fill="#3F3F46">{short_lbl}</text>'
+            )
+        svg_body = "".join(bars_svg)
+        subtitle = f'<span class="corp-chart-unit">หน่วย: {unit}</span>' if unit else ""
+        return (
+            f'<div class="corp-chart-card" contenteditable="false">'
+            f'<div class="corp-chart-head"><strong>{title}</strong>{subtitle}</div>'
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" style="max-width:{width}px;height:auto;display:block;margin:0 auto;">{svg_body}</svg>'
+            f'</div>'
+        )
+
+    row_h = 34
+    width = 640
+    height = 22 + len(parsed_items) * row_h + 10
+    lbl_w = 195
+    val_w = 100
+    bar_area = width - lbl_w - val_w - 20
+    rows_svg = []
+    for idx, (lbl, val) in enumerate(parsed_items):
+        y = 14 + idx * row_h
+        bw = max(6.0, (max(0.0, val) / max_val) * bar_area)
+        col = palette[idx % len(palette)]
+        safe_lbl = html_lib.escape(lbl[:24] + ("…" if len(lbl) > 24 else ""))
+        val_txt = html_lib.escape(f"{_fmt_num(val)}{(' ' + unit) if unit else ''}")
+        rows_svg.append(
+            f'<text x="{lbl_w - 10}" y="{y + 15}" text-anchor="end" font-family="Prompt, sans-serif" font-size="11.5" fill="#27272A">{safe_lbl}</text>'
+            f'<rect x="{lbl_w}" y="{y + 3}" width="{bar_area}" height="17" rx="4" fill="#F1F5F9"/>'
+            f'<rect x="{lbl_w}" y="{y + 3}" width="{bw:.1f}" height="17" rx="4" fill="{col}"/>'
+            f'<text x="{lbl_w + bw + 8:.1f}" y="{y + 15}" font-family="Prompt, sans-serif" font-size="11" font-weight="600" fill="#18181B">{val_txt}</text>'
+        )
+    subtitle = f'<span class="corp-chart-unit">หน่วย: {unit}</span>' if unit else ""
+    return (
+        f'<div class="corp-chart-card" contenteditable="false">'
+        f'<div class="corp-chart-head"><strong>{title}</strong>{subtitle}</div>'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" style="max-width:{width}px;height:auto;display:block;margin:0 auto;">{"".join(rows_svg)}</svg>'
+        f'</div>'
+    )
+
+
+def render_embedded_charts_to_svg(html_str: str) -> str:
+    """Convert any <div class="corp-chart" data-chart='...'></div> emitted by LLM into crisp inline SVG charts."""
+    if not html_str or "corp-chart" not in html_str:
+        return html_str
+
+    pattern = re.compile(
+        r'<div[^>]*class="[^"]*corp-chart[^"]*"[^>]*data-chart=(?:"([^"]+)"|\'([^\']+)\')[^>]*>.*?</div>',
+        re.IGNORECASE | re.DOTALL,
+    )
+
+    def _repl(match: re.Match[str]) -> str:
+        raw_json = html_lib.unescape(match.group(1) or match.group(2) or "").strip()
+        if not raw_json:
+            return ""
+        try:
+            spec = json.loads(raw_json)
+            if isinstance(spec, dict):
+                svg_html = _render_single_chart_svg(spec)
+                if svg_html:
+                    return svg_html
+        except Exception:
+            pass
+        return ""
+
+    return pattern.sub(_repl, html_str)
 
 
 async def fetch_verified_web_enrichment(
@@ -642,6 +765,7 @@ def sanitize_thai_llm_output(html_str: str) -> str:
     s = re.sub(r"\n?```\s*$", "", s)
     # Remove stray CJK unified ideographs & CJK punctuation
     s = re.sub(r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]+", "", s)
+    s = render_embedded_charts_to_svg(s)
     s = re.sub(r"[ \t]{2,}", " ", s)
     return s.strip()
 

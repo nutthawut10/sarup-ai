@@ -2633,6 +2633,16 @@
       $('bg-job-card')?.classList.add('hidden');
     });
     $('btn-bg-job-kill')?.addEventListener('click', killActiveBgJob);
+    $('btn-copy-bg-transcript')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const txt = $('bg-job-transcript-text')?.textContent || '';
+      if (!txt) return;
+      navigator.clipboard?.writeText(txt).then(
+        () => showIsland('คัดลอกข้อความถอดเสียงแล้ว', 'success', 2000),
+        () => showIsland('ไม่สามารถคัดลอกได้', 'error')
+      );
+    });
     $('btn-bg-job-open-doc')?.addEventListener('click', () => {
       const docId = state.activeBgJob?.document_id || state.activeBgJob?.result?.document_id;
       if (docId) openDocumentById(docId);
@@ -3107,6 +3117,19 @@
 
     const docId = job.document_id || job.result?.document_id;
     $('btn-bg-job-open-doc')?.classList.toggle('hidden', !(job.status === 'completed' && docId));
+
+    const trWrap = $('bg-job-transcript-wrap');
+    const trText = job.result?.transcript || job.result?.transcript_preview || '';
+    if (trWrap) {
+      if (trText) {
+        const totalLen = Number(job.result?.transcript_length || trText.length);
+        $('bg-job-transcript-title').textContent = `ดูข้อความที่ถอดเสียงได้ (${totalLen.toLocaleString()} ตัวอักษร)`;
+        $('bg-job-transcript-text').textContent = trText + (totalLen > trText.length ? '\n\n... (เปิดดูฉบับเต็มได้ที่ปุ่ม "ถอดเสียง / ต้นฉบับ" ในหน้า A4 Editor)' : '');
+        trWrap.classList.remove('hidden');
+      } else {
+        trWrap.classList.add('hidden');
+      }
+    }
 
     const errBox = $('bg-job-error');
     if (errBox) {

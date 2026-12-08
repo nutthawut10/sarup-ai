@@ -2691,3 +2691,97 @@ table.corp-table td {
   margin: 5px 0 0;
   padding-left: 18px;
 }
+
+/* Executive KPI Strip & Inline SVG Chart Cards (Screen + Print Exact) */
+.corp-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin: 12px 0 16px;
+  page-break-inside: avoid;
+}
+
+.corp-kpi-card {
+  background: #F8FAFC;
+  border: 1px solid #CBD5E1;
+  border-top: 3px solid #007A5E;
+  border-radius: 6px;
+  padding: 9px 11px;
+  text-align: center;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.corp-kpi-val {
+  font-size: 1.12rem;
+  font-weight: 700;
+  color: #0E6B47;
+  line-height: 1.25;
+}
+
+.corp-kpi-lbl {
+  font-size: 0.74rem;
+  color: #475569;
+  margin-top: 2px;
+}
+
+.corp-chart-card {
+  margin: 14px 0 18px;
+  padding: 12px 14px;
+  border: 1px solid #CBD5E1;
+  border-radius: 8px;
+  background: #FFFFFF;
+  page-break-inside: avoid;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.corp-chart-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  font-size: 0.86rem;
+  color: #18181B;
+}
+
+.corp-chart-unit {
+  font-size: 0.73rem;
+  color: #64748B;
+}
+
+/* Live Transcript Preview in Background Progress Card */
+.bg-transcript-box {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-canvas);
+  padding: 8px 10px;
+}
+
+.bg-transcript-box summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.bg-transcript-pre {
+  margin: 8px 0 0;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  line-height: 1.65;
+  color: var(--text-secondary);
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}

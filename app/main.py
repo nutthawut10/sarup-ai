@@ -2815,12 +2815,18 @@ async def _run_bg_summarize_job(
             web_sources = await fetch_verified_web_enrichment(fallback_title, extracted_text)
 
         web_note = f" + อ้างอิงเว็บ {len(web_sources)} แหล่ง" if web_sources else ""
+        preview_tr = extracted_text[:4000] if source_type == "audio" else ""
         _update_bg_job(
             job_id,
             status="running",
             step_index=3,
             progress_pct=62,
             step_detail=f"ส่งให้ AI LLM ({model_label}) วิเคราะห์เนื้อหา {len(extracted_text):,} ตัวอักษร{web_note}...",
+            result={
+                "transcript_preview": preview_tr,
+                "transcript_length": len(extracted_text),
+                "transcript_meta": transcript_meta,
+            } if preview_tr else None,
         )
 
         stored_source = extracted_text[:120_000]
@@ -2935,6 +2941,8 @@ async def _run_bg_summarize_job(
                 "duration_sec": duration_sec,
                 "summary_job_id": job_rec_id,
                 "transcript_meta": transcript_meta,
+                "transcript_preview": stored_source[:4000] if source_type == "audio" else "",
+                "transcript_length": len(stored_source),
             },
         )
     except asyncio.CancelledError:
