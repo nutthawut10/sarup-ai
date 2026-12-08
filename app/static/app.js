@@ -576,8 +576,48 @@
     $('sum-text-stats').textContent = `${words.toLocaleString()} คำ · ${text.length.toLocaleString()} ตัวอักษร`;
   }
 
+  const MAX_UPLOAD_BYTES = 150 * 1024 * 1024; // 150 MB
+
+  function uploadWithProgress(url, formData, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url, true);
+      xhr.withCredentials = true;
+      xhr.timeout = 600000; // 10 min for 150MB upload + whisper/AI
+      if (xhr.upload && typeof onProgress === 'function') {
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+            onProgress(pct, ev.loaded, ev.total);
+          }
+        };
+      }
+      xhr.onload = () => {
+        let data = null;
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch (_) {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+        } else {
+          const msg = (data && (data.detail || data.message)) || `HTTP ${xhr.status}`;
+          reject(new Error(msg));
+        }
+      };
+      xhr.onerror = () => reject(new Error('เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จระหว่างอัปโหลดไฟล์'));
+      xhr.ontimeout = () => reject(new Error('การอัปโหลดหรือประมวลผลไฟล์ใช้เวลานานเกินกำหนด'));
+      xhr.send(formData);
+    });
+  }
+
   function handleSelectedFile(file) {
     if (!file) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showIsland('ไฟล์เอกสารมีขนาดใหญ่เกิน 150MB', 'error', 4000);
+      return;
+    }
     state.selectedFile = file;
     const ext = (file.name.split('.').pop() || 'FILE').toUpperCase();
     $('selected-file-ext').textContent = ext;
@@ -595,8 +635,8 @@
   /* All-Format Audio Upload & Transcribe First (v2) */
   function handleSelectedAudioFile(file) {
     if (!file) return;
-    if (file.size > 52 * 1024 * 1024) {
-      showIsland('ไฟล์เสียงมีขนาดใหญ่เกิน 50MB', 'error', 4000);
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showIsland('ไฟล์เสียงมีขนาดใหญ่เกิน 150MB', 'error', 4000);
       return;
     }
     if (state.audioPreviewUrl) {
@@ -641,7 +681,16 @@
       const lang = $('audio-transcribe-lang').value || 'auto';
       if (lang) fd.append('language', lang);
 
-      const res = await api('/api/audio/transcribe', { method: 'POST', body: fd });
+      const res = await uploadWithProgress('/api/audio/transcribe', fd, (pct, loaded, total) => {
+        if (pct < 100) {
+          const label = `กำลังอัปโหลดไฟล์เสียง ${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})...`;
+          showIsland(label, 'loading');
+          $('audio-status-line').textContent = label;
+        } else {
+          showIsland('อัปโหลดครบแล้ว กำลังแปลงและถอดเสียงด้วย Whisper...', 'loading');
+          $('audio-status-line').textContent = 'อัปโหลดครบ 100% — กำลังถอดเสียงด้วย Whisper กรุณารอสักครู่...';
+        }
+      });
       const transcript = res?.transcript || '';
       $('sum-audio-transcript').value = transcript;
       const dur = res?.duration_sec ? `${Math.round(res.duration_sec)} วินาที` : '';
@@ -834,7 +883,18 @@
     showIsland(loadingLabel, 'loading');
 
     try {
-      const res = await api('/api/summarize', requestOpts);
+      let res;
+      if (requestOpts.body instanceof FormData) {
+        res = await uploadWithProgress('/api/summarize', requestOpts.body, (pct, loaded, total) => {
+          if (pct < 100) {
+            showIsland(`กำลังอัปโหลดไฟล์ ${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})...`, 'loading');
+          } else {
+            showIsland(loadingLabel, 'loading');
+          }
+        });
+      } else {
+        res = await api('/api/summarize', requestOpts);
+      }
       const doc = res?.document || res;
       if (doc && res?.job?.transcript_text && !doc.transcript_text) {
         doc.transcript_text = res.job.transcript_text;

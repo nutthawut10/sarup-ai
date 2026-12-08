@@ -18,7 +18,7 @@
 - **สไตล์การเขียนภาษาไทยทางการที่เป็นธรรมชาติ (`corporate_memo`):** ขึ้นต้น `"ตามที่บริษัทฯ ..."` / `"สืบเนื่องจากการประชุม..."`, ย่อหน้าเปิดเรื่อง, หัวข้อย่อยมีคำนำตัวหนา (`ข้อจำกัด:`, `ข้อดี:`, `ข้อเสีย:`, `แนวทางดำเนินการ:`) ปราศจากคำสำนวน AI และอีโมจิ พร้อมระบบ Post-Processor ป้องกันโครงสร้างหัวกระดาษหาย
 
 ### 2. ถอดเสียงและสรุปจากไฟล์เสียงทุกประเภท (All-Format Audio Transcription)
-- รองรับไฟล์เสียง/วิดีโอทุกนามสกุล: `.mp3`, `.wav`, `.m4a`, `.ogg`, `.webm`, `.aac`, `.flac`, `.mp4`, `.3gp` (สูงสุด `50 MB`)
+- รองรับไฟล์เสียง/วิดีโอทุกนามสกุล: `.mp3`, `.wav`, `.m4a`, `.ogg`, `.webm`, `.aac`, `.flac`, `.mp4`, `.3gp` (สูงสุด `150 MB` แบบ Streaming Upload พร้อมแถบแสดงความคืบหน้า)
 - แปลงเสียงเป็น `16kHz mono WAV` ผ่าน **`ffmpeg`** และถอดความอัตโนมัติพร้อม Timestamp `[MM:SS]` ด้วย **`faster-whisper`** (`tiny` int8 CPU, lazy-loaded singleton)
 - รองรับทั้ง **ถอดเสียงก่อนสรุป (Transcribe First)** เพื่อตรวจแก้ข้อความก่อนส่งให้ AI, **สรุปตรงจากไฟล์เสียง**, และ **อัดเสียงสดผ่านไมโครโฟน** (Web Speech API)
 
@@ -45,7 +45,7 @@
 
 ```mermaid
 flowchart LR
-    U["User Browser\n(Desktop / Tablet / Fold 7)"] -->|HTTPS| N["Nginx Reverse Proxy\n(sarup.nutthawut.dev\nclient_max_body_size 60M)"]
+    U["User Browser\n(Desktop / Tablet / Fold 7)"] -->|HTTPS| N["Nginx Reverse Proxy\n(sarup.nutthawut.dev\nclient_max_body_size 160M)"]
     N --> F["FastAPI App (Uvicorn)\nPort 8008"]
 
     F --> A["Audio Engine\nffmpeg + faster-whisper\n(16kHz WAV -> Thai/EN Text)"]
@@ -189,7 +189,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8008 --reload
    [Install]
    WantedBy=multi-user.target
    ```
-4. ตั้งค่า Nginx Reverse Proxy พร้อม `client_max_body_size 60M;` (รองรับไฟล์เสียงสูงสุด 50 MB) และ `proxy_read_timeout 300s;` (รองรับการถอดเสียงและสรุปเอกสารยาว) แล้วออก SSL ผ่าน Certbot
+4. ตั้งค่า Nginx Reverse Proxy พร้อม `client_max_body_size 160M;`, `proxy_request_buffering off;` (รองรับการอัปโหลดไฟล์ขนาดใหญ่สูงสุด 150 MB แบบ Streaming) และ `proxy_read_timeout 600s;` (รองรับการถอดเสียงและสรุปเอกสารยาว) แล้วออก SSL ผ่าน Certbot
 
 ---
 

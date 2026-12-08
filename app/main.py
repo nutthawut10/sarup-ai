@@ -1,7 +1,9 @@
 import base64
 import html as html_lib
+import os
 import re
 import secrets
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -33,7 +35,7 @@ from app.ai_client import (
     smart_summarize_text,
     verify_summary_quality,
 )
-from app.audio_engine import transcribe_audio_file_async
+from app.audio_engine import transcribe_audio_file_async, transcribe_audio_path_async
 from app.config import APP_VERSION, COOKIE_NAME
 from app.database import (
     PRIMARY_CORPORATE_MEMO_NAME,
@@ -330,6 +332,57 @@ async def api_health():
 # Corporate Branding & Logo Upload Endpoints
 # ---------------------------------------------------------------------------
 MAX_LOGO_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_UPLOAD_BYTES = 150 * 1024 * 1024  # 150 MB
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
+
+
+async def _stream_upload_to_tempfile(
+    upload: Any,
+    suffix: str = ".bin",
+    max_bytes: int = MAX_UPLOAD_BYTES,
+) -> tuple[str, int]:
+    """Stream an UploadFile to a temporary file in 1 MB chunks without holding 150 MB in RAM."""
+    tmp_path = ""
+    total = 0
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix or ".bin") as tmp:
+            tmp_path = tmp.name
+            while True:
+                chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    max_mb = max_bytes // (1024 * 1024)
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"ขนาดไฟล์เกินกำหนด (สูงสุด {max_mb} MB)",
+                    )
+                tmp.write(chunk)
+        return tmp_path, total
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+async def _read_upload_limited(upload: Any, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > max_bytes:
+            max_mb = max_bytes // (1024 * 1024)
+            raise HTTPException(
+                status_code=413,
+                detail=f"ขนาดไฟล์เกินกำหนด (สูงสุด {max_mb} MB)",
+            )
+        buf.extend(chunk)
+    return bytes(buf)
 
 
 def _validate_and_encode_logo(filename: str, data: bytes) -> str:
@@ -510,16 +563,26 @@ async def api_audio_transcribe(
         raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์เสียง (file)")
 
     filename = getattr(upload, "filename", "") or "recording.mp3"
-    data = await upload.read()
+    ext = Path(filename).suffix.lower() or ".mp3"
+    tmp_path = ""
     t0 = time.perf_counter()
 
     try:
-        result = await transcribe_audio_file_async(filename, data, language=language)
+        tmp_path, _ = await _stream_upload_to_tempfile(upload, suffix=ext, max_bytes=MAX_UPLOAD_BYTES)
+        result = await transcribe_audio_path_async(tmp_path, filename, language=language)
+    except HTTPException:
+        raise
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as exc:
         log_system_event(user["id"], "audio.transcribe.failed", 500, details=str(exc))
         raise HTTPException(status_code=500, detail=f"ไม่สามารถถอดเสียงได้: {exc}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     log_system_event(
@@ -556,6 +619,7 @@ async def api_summarize(
     model_override: Optional[str] = None
     uploaded_filename = ""
     uploaded_bytes: Optional[bytes] = None
+    uploaded_temp_path = ""
 
     if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
         form = await request.form()
@@ -581,7 +645,11 @@ async def api_summarize(
         upload = form.get("file")
         if upload is not None and hasattr(upload, "read"):
             uploaded_filename = getattr(upload, "filename", "") or ""
-            uploaded_bytes = await upload.read()
+            if source_type == "audio":
+                ext = Path(uploaded_filename or "audio.mp3").suffix.lower() or ".mp3"
+                uploaded_temp_path, _ = await _stream_upload_to_tempfile(upload, suffix=ext, max_bytes=MAX_UPLOAD_BYTES)
+            else:
+                uploaded_bytes = await _read_upload_limited(upload, max_bytes=MAX_UPLOAD_BYTES)
     else:
         try:
             body = await request.json()
@@ -648,7 +716,19 @@ async def api_summarize(
             if not fallback_title:
                 fallback_title = f"สรุปเว็บ: {page_title}" if page_title else "สรุปเนื้อหาจากเว็บไซต์"
         elif source_type == "audio":
-            if uploaded_bytes and uploaded_filename:
+            if uploaded_temp_path and uploaded_filename:
+                tr = await transcribe_audio_path_async(uploaded_temp_path, uploaded_filename, language=language)
+                extracted_text = tr["transcript"]
+                transcript_meta = {
+                    "language": tr["language"],
+                    "duration_sec": tr["duration_sec"],
+                    "segments_count": len(tr["segments"]),
+                }
+                if not extracted_text:
+                    raise ValueError("ไม่พบเสียงพูดในไฟล์เสียงที่อัปโหลด")
+                if not fallback_title:
+                    fallback_title = f"สรุปเสียง: {Path(uploaded_filename).stem}"
+            elif uploaded_bytes and uploaded_filename:
                 tr = await transcribe_audio_file_async(uploaded_filename, uploaded_bytes, language=language)
                 extracted_text = tr["transcript"]
                 transcript_meta = {
@@ -670,6 +750,12 @@ async def api_summarize(
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"ไม่สามารถดึงเนื้อหาต้นฉบับได้: {exc}")
+    finally:
+        if uploaded_temp_path and os.path.exists(uploaded_temp_path):
+            try:
+                os.remove(uploaded_temp_path)
+            except OSError:
+                pass
 
     # Load optional template for template-guided generation
     tpl_html: Optional[str] = None
