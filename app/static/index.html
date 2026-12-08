@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
 </head>
 <body>
   <!-- Status Pill (Minimalist Top Notification) -->
@@ -201,6 +201,7 @@
               <div class="bg-job-head-right">
                 <span class="mono-text meta-hint" id="bg-job-elapsed">00:00</span>
                 <span class="mono-text bg-job-pct" id="bg-job-pct">0%</span>
+                <button type="button" class="btn-outline xs danger-text hidden" id="btn-bg-job-kill">หยุดงาน (Kill)</button>
                 <button type="button" class="btn-primary xs hidden" id="btn-bg-job-open-doc">เปิดเอกสาร A4</button>
                 <button type="button" class="btn-ghost xs" id="btn-bg-job-dismiss">ซ่อน</button>
               </div>
@@ -208,6 +209,7 @@
             <div class="bg-progress-track">
               <div class="bg-progress-fill" id="bg-progress-fill" style="width: 0%;"></div>
             </div>
+            <div class="bg-live-status-line" id="bg-job-live-msg"></div>
             <div class="bg-steps-list" id="bg-steps-list"></div>
             <div class="bg-job-error hidden" id="bg-job-error"></div>
           </div>
@@ -1184,6 +1186,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

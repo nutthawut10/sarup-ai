@@ -39,7 +39,12 @@ from app.ai_client import (
     smart_summarize_text,
     verify_summary_quality,
 )
-from app.audio_engine import transcribe_audio_file_async, transcribe_audio_path_async
+from app.audio_engine import (
+    cancel_remote_whisper,
+    kill_local_audio_job,
+    transcribe_audio_file_async,
+    transcribe_audio_path_async,
+)
 from app.config import APP_VERSION, COOKIE_NAME, DATA_DIR
 from app.database import (
     PRIMARY_CORPORATE_MEMO_NAME,
@@ -2379,6 +2384,8 @@ def api_bulk_delete_uploads(
 # Live AI LLM Diagnostic Test & Background Process Engine (v3.4)
 # ---------------------------------------------------------------------------
 _BG_TASKS: set[asyncio.Task[Any]] = set()
+_ACTIVE_JOB_TASKS: dict[str, asyncio.Task[Any]] = {}
+_CANCELLED_JOBS: set[str] = set()
 
 
 def _serialize_bg_job(row: dict[str, Any]) -> dict[str, Any]:
@@ -2459,12 +2466,12 @@ def _update_bg_job(
                 s["status"] = "done"
                 if idx == step_index and step_detail:
                     s["detail"] = step_detail
-            elif status == "failed":
+            elif status in ("failed", "cancelled"):
                 if idx < step_index:
                     s["status"] = "done"
                 elif idx == step_index:
                     s["status"] = "error"
-                    s["detail"] = error_msg[:200]
+                    s["detail"] = (error_msg or "ถูกยกเลิกโดยผู้ใช้")[:200]
             else:
                 if idx < step_index:
                     s["status"] = "done"
@@ -2502,10 +2509,18 @@ def _update_bg_job(
         )
 
 
-def _spawn_bg_task(coro: Any) -> None:
+def _spawn_bg_task(job_id: str, coro: Any) -> None:
     task = asyncio.create_task(coro)
     _BG_TASKS.add(task)
-    task.add_done_callback(_BG_TASKS.discard)
+    _ACTIVE_JOB_TASKS[job_id] = task
+
+    def _cleanup(t: asyncio.Task[Any]) -> None:
+        _BG_TASKS.discard(t)
+        if _ACTIVE_JOB_TASKS.get(job_id) is t:
+            _ACTIVE_JOB_TASKS.pop(job_id, None)
+        _CANCELLED_JOBS.discard(job_id)
+
+    task.add_done_callback(_cleanup)
 
 
 async def _run_bg_transcribe_job(
@@ -2517,21 +2532,28 @@ async def _run_bg_transcribe_job(
 ) -> None:
     t0 = time.perf_counter()
     try:
+        def _cb(msg: str) -> None:
+            if job_id not in _CANCELLED_JOBS:
+                _update_bg_job(job_id, status="running", step_index=2, progress_pct=48, step_detail=msg)
+
         _update_bg_job(
             job_id,
             status="running",
             step_index=2,
-            progress_pct=45,
-            step_detail=f"กำลังแปลงและถอดเสียงไฟล์ {filename}...",
+            progress_pct=35,
+            step_detail=f"กำลังส่งไฟล์ {filename} ไปถอดเสียงผ่าน ai.nutthawut.dev (Colab GPU)...",
         )
-        result = await transcribe_audio_path_async(file_path, filename, language=language)
+        result = await transcribe_audio_path_async(file_path, filename, language=language, job_id=job_id, progress_cb=_cb)
+        if job_id in _CANCELLED_JOBS:
+            return
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        eng = result.get("engine") or "Whisper"
         log_system_event(
             user_id,
             "audio.transcribe.bg",
             200,
             ai_latency_ms=elapsed_ms,
-            details=f"job={job_id} file={filename} lang={result['language']} dur={result['duration_sec']}s",
+            details=f"job={job_id} engine={eng} file={filename} lang={result['language']} dur={result['duration_sec']}s",
         )
         _update_bg_job(
             job_id,
@@ -2539,16 +2561,28 @@ async def _run_bg_transcribe_job(
             step_index=3,
             progress_pct=100,
             step_label="ถอดเสียงสำเร็จพร้อมตรวจสอบข้อความ",
-            step_detail=f"ภาษา {result['language']} · ยาว {round(result['duration_sec'])} วิ ({round(elapsed_ms / 1000, 1)} วิ)",
+            step_detail=f"{eng} · ภาษา {result['language']} · ยาว {round(result['duration_sec'])} วิ ({round(elapsed_ms / 1000, 1)} วิ)",
             result={**result, "elapsed_ms": elapsed_ms},
         )
+    except asyncio.CancelledError:
+        _update_bg_job(
+            job_id,
+            status="cancelled",
+            step_index=2,
+            progress_pct=48,
+            step_label="ยกเลิกงานแล้ว (Killed)",
+            error_msg="ผู้ใช้สั่งหยุดกระบวนการ (Kill Process)",
+        )
+        raise
     except Exception as exc:
+        if job_id in _CANCELLED_JOBS:
+            return
         log_system_event(user_id, "audio.transcribe.bg.failed", 500, details=f"job={job_id} err={exc}")
         _update_bg_job(
             job_id,
             status="failed",
             step_index=2,
-            progress_pct=45,
+            progress_pct=48,
             step_label="ถอดเสียงไม่สำเร็จ",
             error_msg=str(exc),
         )
@@ -2616,12 +2650,19 @@ async def _run_bg_summarize_job(
                 fallback_title = f"สรุปเว็บ: {page_title}" if page_title else "สรุปเนื้อหาจากเว็บไซต์"
         elif source_type == "audio":
             if uploaded_path and uploaded_filename:
-                tr = await transcribe_audio_path_async(uploaded_path, uploaded_filename, language=language)
+                def _audio_cb(msg: str) -> None:
+                    if job_id not in _CANCELLED_JOBS:
+                        _update_bg_job(job_id, status="running", step_index=2, progress_pct=42, step_detail=msg)
+
+                tr = await transcribe_audio_path_async(
+                    uploaded_path, uploaded_filename, language=language, job_id=job_id, progress_cb=_audio_cb
+                )
                 extracted_text = tr["transcript"]
                 transcript_meta = {
                     "language": tr["language"],
                     "duration_sec": tr["duration_sec"],
                     "segments_count": len(tr["segments"]),
+                    "engine": tr.get("engine") or "Whisper",
                 }
                 if not extracted_text:
                     raise ValueError("ไม่พบเสียงพูดในไฟล์เสียงที่อัปโหลด")
@@ -2767,7 +2808,19 @@ async def _run_bg_summarize_job(
                 "transcript_meta": transcript_meta,
             },
         )
+    except asyncio.CancelledError:
+        _update_bg_job(
+            job_id,
+            status="cancelled",
+            step_index=current_step,
+            progress_pct=min(95, current_step * 20),
+            step_label="ยกเลิกงานแล้ว (Killed)",
+            error_msg="ผู้ใช้สั่งหยุดกระบวนการ (Kill Process)",
+        )
+        raise
     except Exception as exc:
+        if job_id in _CANCELLED_JOBS:
+            return
         log_system_event(user["id"], f"summarize.bg.{source_type}.failed", 500, details=f"job={job_id} err={exc}")
         _update_bg_job(
             job_id,
@@ -2824,7 +2877,7 @@ async def api_start_transcribe_job(
             "พร้อมตรวจสอบข้อความ",
         ],
     )
-    _spawn_bg_task(_run_bg_transcribe_job(job["id"], user["id"], saved["path"], filename, language))
+    _spawn_bg_task(job["id"], _run_bg_transcribe_job(job["id"], user["id"], saved["path"], filename, language))
     return {"ok": True, "job": job}
 
 
@@ -2926,6 +2979,7 @@ async def api_start_summarize_job(
         ],
     )
     _spawn_bg_task(
+        job["id"],
         _run_bg_summarize_job(
             job["id"],
             dict(user),
@@ -2971,6 +3025,51 @@ def api_get_bg_job(job_id: str, user: dict[str, Any] = Depends(get_current_user)
     if row["user_id"] != user["id"] and user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์ดูงานนี้")
     return {"ok": True, "job": _serialize_bg_job(row)}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def api_cancel_bg_job(job_id: str, user: dict[str, Any] = Depends(get_current_user)):
+    with get_db() as db:
+        row = db.fetchone("SELECT * FROM background_jobs WHERE id = ?", (job_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบงานประมวลผลนี้")
+    if row["user_id"] != user["id"] and user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์หยุดงานนี้")
+
+    _CANCELLED_JOBS.add(job_id)
+    local_killed = kill_local_audio_job(job_id)
+    remote_killed = await cancel_remote_whisper(job_id)
+
+    task = _ACTIVE_JOB_TASKS.get(job_id)
+    task_cancelled = False
+    if task is not None and not task.done():
+        task.cancel()
+        task_cancelled = True
+
+    _update_bg_job(
+        job_id,
+        status="cancelled",
+        step_index=int(row.get("step_index") or 1),
+        progress_pct=int(row.get("progress_pct") or 0),
+        step_label="ยกเลิกงานแล้ว (Killed)",
+        error_msg="ผู้ใช้สั่งหยุดกระบวนการ (Kill Process)",
+    )
+    log_system_event(
+        user["id"],
+        "jobs.kill",
+        200,
+        details=f"job={job_id} task={task_cancelled} local={local_killed} colab={remote_killed}",
+    )
+    with get_db() as db:
+        updated = db.fetchone("SELECT * FROM background_jobs WHERE id = ?", (job_id,))
+    return {
+        "ok": True,
+        "killed": True,
+        "task_cancelled": task_cancelled,
+        "local_killed": local_killed,
+        "remote_killed": remote_killed,
+        "job": _serialize_bg_job(updated) if updated else None,
+    }
 
 
 # ---------------------------------------------------------------------------

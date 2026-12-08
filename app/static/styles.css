@@ -2454,6 +2454,28 @@ table.corp-table td {
   border-radius: 999px;
   background: #007A5E;
   transition: width 0.35s ease;
+  position: relative;
+  overflow: hidden;
+}
+
+.bg-progress-fill.running::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.38) 50%, transparent 100%);
+  animation: bgShimmer 1.5s linear infinite;
+}
+
+@keyframes bgShimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+
+.bg-live-status-line {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  margin: -4px 0 10px;
+  min-height: 18px;
 }
 
 .bg-progress-fill.err {

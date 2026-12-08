@@ -2522,6 +2522,7 @@
     $('btn-bg-job-dismiss')?.addEventListener('click', () => {
       $('bg-job-card')?.classList.add('hidden');
     });
+    $('btn-bg-job-kill')?.addEventListener('click', killActiveBgJob);
     $('btn-bg-job-open-doc')?.addEventListener('click', () => {
       const docId = state.activeBgJob?.document_id || state.activeBgJob?.result?.document_id;
       if (docId) openDocumentById(docId);
@@ -2867,7 +2868,8 @@
     const fill = $('bg-progress-fill');
     if (fill) {
       fill.style.width = `${pct}%`;
-      fill.classList.toggle('err', job.status === 'failed');
+      fill.classList.toggle('err', job.status === 'failed' || job.status === 'cancelled');
+      fill.classList.toggle('running', job.status === 'running' || job.status === 'queued');
     }
 
     const pill = $('bg-job-status-pill');
@@ -2875,6 +2877,9 @@
       if (job.status === 'completed') {
         pill.textContent = 'เสร็จสมบูรณ์';
         pill.className = 'status-pill ok';
+      } else if (job.status === 'cancelled') {
+        pill.textContent = 'ยกเลิกแล้ว (Killed)';
+        pill.className = 'status-pill err';
       } else if (job.status === 'failed') {
         pill.textContent = 'ผิดพลาด';
         pill.className = 'status-pill err';
@@ -2884,13 +2889,23 @@
       }
     }
 
+    const isRunning = job.status === 'running' || job.status === 'queued';
+    $('btn-bg-job-kill')?.classList.toggle('hidden', !isRunning);
+
+    const liveMsg = $('bg-job-live-msg');
+    if (liveMsg) {
+      const stepsArr = Array.isArray(job.steps) ? job.steps : [];
+      const curStep = stepsArr.find((s) => s.status === 'running') || stepsArr[(job.step_index || 1) - 1];
+      liveMsg.textContent = (curStep && curStep.detail) || job.step_label || '';
+    }
+
     const docId = job.document_id || job.result?.document_id;
     $('btn-bg-job-open-doc')?.classList.toggle('hidden', !(job.status === 'completed' && docId));
 
     const errBox = $('bg-job-error');
     if (errBox) {
-      if (job.status === 'failed' && job.error_msg) {
-        errBox.textContent = `รายละเอียดข้อผิดพลาด: ${job.error_msg}`;
+      if ((job.status === 'failed' || job.status === 'cancelled') && job.error_msg) {
+        errBox.textContent = `${job.status === 'cancelled' ? 'สถานะ:' : 'รายละเอียดข้อผิดพลาด:'} ${job.error_msg}`;
         errBox.classList.remove('hidden');
       } else {
         errBox.classList.add('hidden');
@@ -2988,12 +3003,18 @@
               openDocumentById(docId);
             }
           }
-        } else if (latest.status === 'failed') {
+        } else if (latest.status === 'failed' || latest.status === 'cancelled') {
           stopBgJobTimers();
           try {
             localStorage.removeItem('sarup_active_job_id');
           } catch (_) {}
-          showIsland(`งานเบื้องหลังไม่สำเร็จ: ${latest.error_msg || 'Unknown error'}`, 'error', 5000);
+          showIsland(
+            latest.status === 'cancelled'
+              ? 'หยุดกระบวนการ (Kill Process) เรียบร้อยแล้ว'
+              : `งานเบื้องหลังไม่สำเร็จ: ${latest.error_msg || 'Unknown error'}`,
+            latest.status === 'cancelled' ? 'info' : 'error',
+            4500
+          );
         }
       } catch (_) {}
     };
@@ -3019,6 +3040,28 @@
       try {
         localStorage.removeItem('sarup_active_job_id');
       } catch (__) {}
+    }
+  }
+
+  async function killActiveBgJob() {
+    const job = state.activeBgJob;
+    if (!job || !job.id) return;
+    if (!window.confirm('ต้องการสั่งหยุด (Kill Process) งานที่กำลังประมวลผลอยู่ใช่หรือไม่?')) return;
+    const btn = $('btn-bg-job-kill');
+    if (btn) btn.disabled = true;
+    showIsland('กำลังสั่ง Kill Process ทั้งบนเซิร์ฟเวอร์และ Colab GPU...', 'loading');
+    try {
+      const res = await api(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST' });
+      stopBgJobTimers();
+      try {
+        localStorage.removeItem('sarup_active_job_id');
+      } catch (_) {}
+      if (res?.job) renderBgJob(res.job);
+      showIsland('หยุดกระบวนการ (Kill Process) เรียบร้อยแล้ว', 'success', 3500);
+    } catch (err) {
+      showIsland(`สั่งหยุดงานไม่สำเร็จ: ${err.message}`, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 

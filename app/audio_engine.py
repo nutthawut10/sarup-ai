@@ -4,8 +4,11 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
+import httpx
+
+from app.ai_client import get_effective_ai_config
 from app.config import DATA_DIR
 
 SUPPORTED_AUDIO_EXTENSIONS = {
@@ -30,6 +33,76 @@ WHISPER_MODEL_NAME = os.getenv("SARUP_WHISPER_MODEL", "tiny").strip() or "tiny"
 
 _model_lock = threading.Lock()
 _whisper_model: Any = None
+_LOCAL_FFMPEG_PROCS: dict[str, subprocess.Popen[bytes]] = {}
+_LOCAL_FFMPEG_LOCK = threading.Lock()
+
+
+def kill_local_audio_job(job_id: str) -> bool:
+    if not job_id:
+        return False
+    with _LOCAL_FFMPEG_LOCK:
+        proc = _LOCAL_FFMPEG_PROCS.pop(job_id, None)
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+            return True
+        except Exception:
+            pass
+    return False
+
+
+async def cancel_remote_whisper(job_id: str) -> bool:
+    if not job_id:
+        return False
+    cfg = get_effective_ai_config()
+    base_url = cfg["base_url"].rstrip("/")
+    api_key = cfg["api_key"]
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            resp = await client.post(f"{base_url}/audio/transcriptions/{job_id}/cancel", headers=headers)
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
+async def transcribe_via_ai_gateway(
+    in_path: str,
+    filename: str,
+    language: Optional[str] = None,
+    job_id: str = "",
+) -> dict[str, Any]:
+    cfg = get_effective_ai_config()
+    base_url = cfg["base_url"].rstrip("/")
+    api_key = cfg["api_key"]
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    lang_val = (language or "auto").strip().lower() or "auto"
+
+    with open(in_path, "rb") as f_in:
+        files = {"file": (filename or Path(in_path).name, f_in, "application/octet-stream")}
+        data = {"language": lang_val, "job_id": job_id or "sarup"}
+        async with httpx.AsyncClient(timeout=httpx.Timeout(560.0, connect=15.0), follow_redirects=True) as client:
+            resp = await client.post(
+                f"{base_url}/audio/transcriptions",
+                headers=headers,
+                files=files,
+                data=data,
+            )
+            if resp.status_code >= 400:
+                try:
+                    err_body = resp.json()
+                    msg = (err_body.get("error") or {}).get("message") or err_body.get("detail") or resp.text[:300]
+                except Exception:
+                    msg = resp.text[:300]
+                raise RuntimeError(f"AI Gateway Whisper HTTP {resp.status_code}: {msg}")
+            body = resp.json()
+
+    if not isinstance(body, dict) or "transcript" not in body:
+        raise RuntimeError("AI Gateway Whisper returned invalid payload")
+    worker = body.get("worker_name") or "ai.nutthawut.dev"
+    device = (body.get("device") or "gpu").upper()
+    body["engine"] = f"{worker} ({device})"
+    return body
 
 
 def _get_whisper_model() -> Any:
@@ -68,7 +141,7 @@ def _format_mm_ss(seconds: float) -> str:
     return f"[{mins:02d}:{secs:02d}]"
 
 
-def _convert_to_wav_16k_mono(input_path: str, output_path: str) -> None:
+def _convert_to_wav_16k_mono(input_path: str, output_path: str, job_id: str = "") -> None:
     cmd = [
         "ffmpeg",
         "-y",
@@ -83,21 +156,26 @@ def _convert_to_wav_16k_mono(input_path: str, output_path: str) -> None:
         "1",
         output_path,
     ]
+    proc: Optional[subprocess.Popen[bytes]] = None
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=600,
-            check=False,
-        )
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if job_id:
+            with _LOCAL_FFMPEG_LOCK:
+                _LOCAL_FFMPEG_PROCS[job_id] = proc
+        _, stderr_bytes = proc.communicate(timeout=600)
     except FileNotFoundError as exc:
         raise RuntimeError("ไม่พบโปรแกรม ffmpeg บนเซิร์ฟเวอร์สำหรับแปลงไฟล์เสียง") from exc
     except subprocess.TimeoutExpired as exc:
+        if proc:
+            proc.kill()
         raise RuntimeError("การแปลงไฟล์เสียงด้วย ffmpeg ใช้เวลานานเกินกำหนด") from exc
+    finally:
+        if job_id:
+            with _LOCAL_FFMPEG_LOCK:
+                _LOCAL_FFMPEG_PROCS.pop(job_id, None)
 
     if proc.returncode != 0 or not os.path.isfile(output_path):
-        err_tail = proc.stderr.decode("utf-8", errors="replace")[-400:]
+        err_tail = (stderr_bytes or b"").decode("utf-8", errors="replace")[-400:]
         raise RuntimeError(f"ไม่สามารถแปลงไฟล์เสียงได้ (ffmpeg error): {err_tail.strip()}")
 
 
@@ -105,6 +183,7 @@ def transcribe_audio_path(
     in_path: str,
     filename: str,
     language: Optional[str] = None,
+    job_id: str = "",
 ) -> dict[str, Any]:
     if not in_path or not os.path.isfile(in_path):
         raise ValueError("ไม่พบไฟล์เสียงที่อัปโหลด")
@@ -131,7 +210,7 @@ def transcribe_audio_path(
         with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as f_wav:
             wav_path = f_wav.name
 
-        _convert_to_wav_16k_mono(in_path, wav_path)
+        _convert_to_wav_16k_mono(in_path, wav_path, job_id=job_id)
 
         model = _get_whisper_model()
         segments_iter, info = model.transcribe(
@@ -167,6 +246,8 @@ def transcribe_audio_path(
             "segments": segments,
             "language": detected_lang,
             "duration_sec": duration_sec,
+            "engine": "Local Server (CPU)",
+            "model": f"faster-whisper-{WHISPER_MODEL_NAME}",
         }
     finally:
         if wav_path and os.path.exists(wav_path):
@@ -205,8 +286,20 @@ async def transcribe_audio_path_async(
     in_path: str,
     filename: str,
     language: Optional[str] = None,
+    job_id: str = "",
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(transcribe_audio_path, in_path, filename, language)
+    # 1. Try offloading to ai.nutthawut.dev (Colab T4 GPU) first!
+    try:
+        if progress_cb:
+            progress_cb("กำลังส่งไฟล์เสียงไปแปลงและถอดความบน Colab T4 GPU (ai.nutthawut.dev)...")
+        return await transcribe_via_ai_gateway(in_path, filename, language=language, job_id=job_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as remote_exc:
+        if progress_cb:
+            progress_cb(f"Colab GPU ไม่พร้อม ({str(remote_exc)[:80]}) — สลับถอดเสียงด้วย Server CPU อัตโนมัติ...")
+        return await asyncio.to_thread(transcribe_audio_path, in_path, filename, language, job_id)
 
 
 async def transcribe_audio_file_async(
