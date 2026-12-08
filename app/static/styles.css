@@ -129,6 +129,7 @@ button, input, textarea, select {
 .ico {
   width: 17px;
   height: 17px;
+  padding: 0;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.6;
@@ -137,9 +138,9 @@ button, input, textarea, select {
   flex-shrink: 0;
 }
 
-.ico.sm { width: 15px; height: 15px; }
-.ico.lg { width: 22px; height: 22px; }
-.ico.xl { width: 28px; height: 28px; }
+.ico.sm { width: 15px; height: 15px; padding: 0; }
+.ico.lg { width: 22px; height: 22px; padding: 0; }
+.ico.xl { width: 28px; height: 28px; padding: 0; }
 .muted-ico { color: var(--text-muted); margin-bottom: 6px; }
 
 /* ==================== SURFACES ==================== */
@@ -149,6 +150,8 @@ button, input, textarea, select {
   border-radius: var(--radius-lg);
   padding: 20px;
   box-shadow: var(--shadow-xs);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .surface-bar {
@@ -308,8 +311,8 @@ button, input, textarea, select {
 .btn-link:hover { text-decoration: underline; }
 .btn-full { width: 100%; }
 
-.sm { padding: 6px 12px; font-size: 0.82rem; border-radius: 8px; }
-.xs { padding: 4px 9px; font-size: 0.77rem; border-radius: 7px; }
+.btn-primary.sm, .btn-outline.sm, .btn-ghost.sm, .btn-link.sm { padding: 6px 12px; font-size: 0.82rem; border-radius: 8px; }
+.btn-primary.xs, .btn-outline.xs, .btn-ghost.xs, .btn-link.xs { padding: 4px 9px; font-size: 0.77rem; border-radius: 7px; }
 
 .icon-btn {
   width: 34px;
@@ -332,6 +335,8 @@ button, input, textarea, select {
 
 .field-input, .field-textarea, .field-select {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   padding: 9px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
@@ -340,6 +345,10 @@ button, input, textarea, select {
   font-size: 0.89rem;
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.field-select {
+  text-overflow: ellipsis;
 }
 
 .field-input:focus, .field-textarea:focus, .field-select:focus {
@@ -369,6 +378,8 @@ button, input, textarea, select {
   flex-direction: column;
   gap: 5px;
   margin-bottom: 13px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .form-group label {
@@ -1424,12 +1435,13 @@ body.focus-mode .editor-toolbar { top: 10px; max-width: 880px; margin: 0 auto 12
 .kpi-label { font-size: 0.78rem; color: var(--text-secondary); }
 .kpi-value { font-size: 1.45rem; font-weight: 600; margin-top: 3px; }
 
-.table-card { padding: 16px; }
-.table-scroll { overflow-x: auto; }
+.table-card { padding: 16px; min-width: 0; max-width: 100%; overflow: hidden; }
+.table-scroll { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; display: block; }
 
-.data-table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+.data-table { width: 100%; min-width: 540px; border-collapse: collapse; font-size: 0.83rem; }
 .data-table th, .data-table td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); }
-.data-table th { font-weight: 600; color: var(--text-secondary); font-size: 0.77rem; }
+.data-table th { font-weight: 600; color: var(--text-secondary); font-size: 0.77rem; white-space: nowrap; }
+.data-table td .status-pill, .data-table td button { white-space: nowrap; }
 .muted-cell { text-align: center !important; color: var(--text-muted); padding: 18px !important; }
 
 .settings-form { margin-top: 14px; max-width: 600px; }
@@ -1594,7 +1606,19 @@ body.focus-mode .editor-toolbar { top: 10px; max-width: 880px; margin: 0 auto 12
   padding: 16px;
 }
 
-.modal-card { width: 100%; max-width: 500px; max-height: 92vh; overflow-y: auto; padding: 0; box-shadow: var(--shadow-md); }
+.modal-card {
+  width: 100%;
+  max-width: 500px;
+  max-height: 90dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  box-shadow: var(--shadow-md);
+}
+.modal-card .modal-header { flex-shrink: 0; background: var(--bg-surface); }
+.modal-card .modal-body { overflow-y: auto; flex: 1; min-height: 0; }
+.modal-card .modal-footer { flex-shrink: 0; flex-wrap: wrap; }
 .modal-card.sm { max-width: 400px; }
 .modal-card.lg { max-width: 580px; }
 
@@ -2012,8 +2036,8 @@ table.corp-table td {
 
 /* ==================== RESPONSIVE (DESKTOP -> TABLET -> FOLD 7 COVER <= 520px) ==================== */
 @media (max-width: 1080px) {
-  .summarize-grid { grid-template-columns: 1fr; }
-  .health-cards-grid { grid-template-columns: 1fr; }
+  .summarize-grid { grid-template-columns: minmax(0, 1fr); }
+  .health-cards-grid { grid-template-columns: minmax(0, 1fr); }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
@@ -2026,7 +2050,7 @@ table.corp-table td {
   }
   .mobile-only { display: inline-flex; }
   .mobile-bottom-bar { display: flex; }
-  .main-content { padding: 14px 12px 84px; }
+  .main-content { padding: 14px 12px 84px; max-width: 100%; overflow-x: clip; }
   .topbar { padding: 10px 14px; }
 }
 
@@ -2037,19 +2061,56 @@ table.corp-table td {
     padding: 1.25rem;
   }
   .a4-editor { min-height: 58vh; font-size: 10.5pt; }
-  .editorial-opt-row, .branding-fields-grid { grid-template-columns: 1fr; }
+  .editorial-opt-row, .branding-fields-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 520px) {
+  .auth-screen { padding: 14px 12px; }
+  .auth-card { width: 100%; max-width: 100%; padding: 20px 16px; }
+  .auth-brand { gap: 10px; }
+  .auth-brand > div { min-width: 0; }
+  .auth-subtitle { font-size: 0.76rem; word-break: break-word; }
+
   .surface-card { padding: 14px; border-radius: 14px; }
   .topbar-subtitle { display: none; }
   .health-pill span:last-child { display: none; }
+
+  /* Summarize View Fold 7 */
+  .summarize-grid, .sum-input-card, .sum-options-card, .editorial-options-box {
+    min-width: 0;
+    max-width: 100%;
+  }
   .source-switcher { flex-wrap: wrap; }
-  .source-switcher .seg-btn { flex: 1 1 46%; font-size: 0.78rem; padding: 7px 6px; }
-  .docs-grid, .templates-grid { grid-template-columns: 1fr; }
+  .source-switcher .seg-btn { flex: 1 1 46%; font-size: 0.78rem; padding: 7px 6px; min-width: 0; }
+  .sum-meta-row { flex-direction: column; gap: 8px; }
+  .sum-meta-row .flex-1 { min-width: 0; width: 100%; }
+
+  /* Docs & Templates */
+  .docs-grid, .templates-grid { grid-template-columns: minmax(0, 1fr); }
+
+  /* Editor AI Inline Bar */
   .ai-custom-inline { max-width: 100%; min-width: 100%; }
+  .ai-custom-inline .btn-primary, #btn-ai-inline-run { white-space: nowrap; flex-shrink: 0; }
   .docbar-actions { width: 100%; }
   .docbar-actions .btn-outline, .docbar-actions .btn-primary { padding: 6px 9px; font-size: 0.77rem; }
+
+  /* Verifier / Source Drawer Header */
+  .drawer-header { gap: 6px; padding: 10px 12px; }
+  .drawer-tabs { flex: 1; min-width: 0; }
+  .drawer-tabs .seg-btn { font-size: 0.72rem; padding: 6px 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .drawer-header .icon-btn { flex-shrink: 0; }
+
+  /* Admin Tabs & Branding Shortcut Card */
+  .admin-tabs { max-width: 100%; }
+  .admin-tabs .seg-btn { font-size: 0.72rem; padding: 6px 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .branding-shortcut-card .health-section-header { flex-direction: column; align-items: stretch; gap: 10px; }
+  .branding-shortcut-card .health-section-header button { width: 100%; justify-content: center; }
+
+  /* Modal Footer on narrow screens */
+  .modal-overlay { padding: 10px; }
+  .modal-card .modal-footer { gap: 8px; }
+  .modal-card .modal-footer .btn-primary,
+  .modal-card .modal-footer .btn-outline { flex: 1 1 auto; justify-content: center; white-space: nowrap; font-size: 0.8rem; }
 
   /* Fold 7 Cover Screen Corporate Memo Wrapping */
   .corp-letterhead { flex-direction: column; align-items: flex-start; gap: 6px; }
@@ -2163,58 +2224,4 @@ table.corp-table td {
     background: #D6EEF8 !important;
     color: #111827 !important;
   }
-}
-
-/* ==================== PLATFORM CORPORATE LOGO LOCKUP ==================== */
-.platform-logo-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: #FFFFFF;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 9px;
-  padding: 4px 8px;
-  flex-shrink: 0;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-}
-
-.sidebar-logo-pill {
-  padding: 4px 7px;
-}
-
-.platform-brand-logo {
-  display: block;
-  height: 26px;
-  width: auto;
-  max-width: 112px;
-  object-fit: contain;
-}
-
-.sidebar.collapsed .sidebar-logo-pill {
-  padding: 3px 4px;
-}
-
-.sidebar.collapsed .platform-brand-logo {
-  height: 18px;
-  max-width: 34px;
-}
-
-.auth-brand-stacked {
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 10px;
-}
-
-.auth-logo-pill {
-  padding: 8px 16px;
-  border-radius: 12px;
-}
-
-.auth-brand-logo {
-  display: block;
-  height: 44px;
-  width: auto;
-  max-width: 190px;
-  object-fit: contain;
 }
