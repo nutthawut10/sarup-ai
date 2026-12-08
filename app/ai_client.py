@@ -321,7 +321,7 @@ async def call_ai_chat(
             "max_tokens": max_tokens,
             "stream": False,
         }
-        async with httpx.AsyncClient(timeout=150.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=240.0, follow_redirects=True) as client:
             resp = await client.post(
                 f"{base_url}/chat/completions",
                 headers=headers,

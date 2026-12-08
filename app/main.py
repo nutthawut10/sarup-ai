@@ -1,11 +1,14 @@
+import asyncio
 import base64
 import html as html_lib
+import json
 import os
 import re
 import secrets
 import shutil
 import tempfile
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -2367,6 +2370,605 @@ def api_bulk_delete_uploads(
         details=f"deleted={deleted_count} freed={freed_bytes} all={delete_all}",
     )
     return {"ok": True, "deleted_count": deleted_count, "freed_bytes": freed_bytes}
+
+
+# ---------------------------------------------------------------------------
+# Live AI LLM Diagnostic Test & Background Process Engine (v3.4)
+# ---------------------------------------------------------------------------
+_BG_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _serialize_bg_job(row: dict[str, Any]) -> dict[str, Any]:
+    out = dict(row)
+    try:
+        out["steps"] = json.loads(out.get("steps_json") or "[]")
+    except Exception:
+        out["steps"] = []
+    try:
+        out["result"] = json.loads(out.get("result_json") or "null")
+    except Exception:
+        out["result"] = None
+    out.pop("steps_json", None)
+    out.pop("result_json", None)
+    return out
+
+
+def _create_bg_job(
+    user_id: int,
+    job_type: str,
+    title: str,
+    step_labels: list[str],
+) -> dict[str, Any]:
+    job_id = str(uuid.uuid4())
+    now = now_str()
+    steps = [
+        {"step": i + 1, "label": lbl, "status": "running" if i == 0 else "pending", "detail": ""}
+        for i, lbl in enumerate(step_labels)
+    ]
+    with get_db() as db:
+        db.execute(
+            """
+            INSERT INTO background_jobs
+                (id, user_id, job_type, title, status, step_index, total_steps, step_label, progress_pct, steps_json, result_json, error_msg, document_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'running', 1, ?, ?, 10, ?, NULL, '', NULL, ?, ?)
+            """,
+            (
+                job_id,
+                user_id,
+                job_type,
+                (title or "งานประมวลผลเบื้องหลัง")[:500],
+                len(step_labels),
+                step_labels[0] if step_labels else "",
+                json.dumps(steps, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        row = db.fetchone("SELECT * FROM background_jobs WHERE id = ?", (job_id,))
+    return _serialize_bg_job(row)
+
+
+def _update_bg_job(
+    job_id: str,
+    *,
+    status: str = "running",
+    step_index: int = 1,
+    progress_pct: int = 10,
+    step_label: Optional[str] = None,
+    step_detail: str = "",
+    result: Any = None,
+    error_msg: str = "",
+    document_id: Optional[int] = None,
+) -> None:
+    now = now_str()
+    with get_db() as db:
+        row = db.fetchone("SELECT * FROM background_jobs WHERE id = ?", (job_id,))
+        if not row:
+            return
+        try:
+            steps = json.loads(row.get("steps_json") or "[]")
+        except Exception:
+            steps = []
+
+        for s in steps:
+            idx = int(s.get("step") or 0)
+            if status == "completed":
+                s["status"] = "done"
+                if idx == step_index and step_detail:
+                    s["detail"] = step_detail
+            elif status == "failed":
+                if idx < step_index:
+                    s["status"] = "done"
+                elif idx == step_index:
+                    s["status"] = "error"
+                    s["detail"] = error_msg[:200]
+            else:
+                if idx < step_index:
+                    s["status"] = "done"
+                elif idx == step_index:
+                    s["status"] = "running"
+                    if step_detail:
+                        s["detail"] = step_detail
+                else:
+                    s["status"] = "pending"
+
+        lbl = step_label
+        if lbl is None and 1 <= step_index <= len(steps):
+            lbl = steps[step_index - 1].get("label", "")
+
+        db.execute(
+            """
+            UPDATE background_jobs
+            SET status = ?, step_index = ?, step_label = ?, progress_pct = ?,
+                steps_json = ?, result_json = COALESCE(?, result_json),
+                error_msg = ?, document_id = COALESCE(?, document_id), updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                status,
+                step_index,
+                (lbl or "")[:255],
+                max(0, min(100, int(progress_pct))),
+                json.dumps(steps, ensure_ascii=False),
+                json.dumps(result, ensure_ascii=False) if result is not None else None,
+                (error_msg or "")[:2000],
+                document_id,
+                now,
+                job_id,
+            ),
+        )
+
+
+def _spawn_bg_task(coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+
+async def _run_bg_transcribe_job(
+    job_id: str,
+    user_id: int,
+    file_path: str,
+    filename: str,
+    language: str,
+) -> None:
+    t0 = time.perf_counter()
+    try:
+        _update_bg_job(
+            job_id,
+            status="running",
+            step_index=2,
+            progress_pct=45,
+            step_detail=f"กำลังแปลงและถอดเสียงไฟล์ {filename}...",
+        )
+        result = await transcribe_audio_path_async(file_path, filename, language=language)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        log_system_event(
+            user_id,
+            "audio.transcribe.bg",
+            200,
+            ai_latency_ms=elapsed_ms,
+            details=f"job={job_id} file={filename} lang={result['language']} dur={result['duration_sec']}s",
+        )
+        _update_bg_job(
+            job_id,
+            status="completed",
+            step_index=3,
+            progress_pct=100,
+            step_label="ถอดเสียงสำเร็จพร้อมตรวจสอบข้อความ",
+            step_detail=f"ภาษา {result['language']} · ยาว {round(result['duration_sec'])} วิ ({round(elapsed_ms / 1000, 1)} วิ)",
+            result={**result, "elapsed_ms": elapsed_ms},
+        )
+    except Exception as exc:
+        log_system_event(user_id, "audio.transcribe.bg.failed", 500, details=f"job={job_id} err={exc}")
+        _update_bg_job(
+            job_id,
+            status="failed",
+            step_index=2,
+            progress_pct=45,
+            step_label="ถอดเสียงไม่สำเร็จ",
+            error_msg=str(exc),
+        )
+
+
+async def _run_bg_summarize_job(
+    job_id: str,
+    user: dict[str, Any],
+    params: dict[str, Any],
+) -> None:
+    t_start = time.perf_counter()
+    source_type = params["source_type"]
+    mode = params["mode"]
+    detail_level = params["detail_level"]
+    tone = params["tone"]
+    language = params["language"]
+    text_input = params["text_input"]
+    url_input = params["url_input"]
+    transcript_input = params["transcript_input"]
+    custom_prompt = params["custom_prompt"]
+    title_input = params["title_input"]
+    folder_id = params["folder_id"]
+    template_id = params["template_id"]
+    model_override = params["model_override"]
+    uploaded_filename = params["uploaded_filename"]
+    uploaded_path = params["uploaded_path"]
+    uploaded_file_record_id = params["uploaded_file_record_id"]
+
+    current_step = 2
+    try:
+        # Step 2: Extract source text or transcribe audio
+        step2_detail = (
+            f"กำลังแปลงและถอดเสียง {uploaded_filename} ด้วย Whisper..."
+            if (source_type == "audio" and uploaded_path)
+            else f"กำลังดึงเนื้อหาจาก {uploaded_filename or url_input or 'ต้นฉบับ'}..."
+        )
+        _update_bg_job(job_id, status="running", step_index=2, progress_pct=30, step_detail=step2_detail)
+
+        extracted_text = ""
+        fallback_title = title_input
+        transcript_meta: Optional[dict[str, Any]] = None
+
+        if source_type == "text":
+            extracted_text = text_input or transcript_input
+            if not extracted_text:
+                raise ValueError("กรุณาวางข้อความที่ต้องการสรุป")
+            if not fallback_title:
+                fallback_title = "บทสรุปจากข้อความ"
+        elif source_type == "file":
+            if not uploaded_path or not uploaded_filename:
+                raise ValueError("กรุณาอัปโหลดไฟล์ (.pdf, .docx, .txt, .md)")
+            raw_bytes = await asyncio.to_thread(Path(uploaded_path).read_bytes)
+            extracted_text = await asyncio.to_thread(extract_text_from_upload, uploaded_filename, raw_bytes)
+            if not extracted_text:
+                raise ValueError("ไม่สามารถดึงข้อความจากไฟล์นี้ได้ (ไฟล์อาจว่างหรือเป็นภาพสแกน)")
+            if not fallback_title:
+                fallback_title = f"สรุปไฟล์: {Path(uploaded_filename).stem}"
+        elif source_type == "url":
+            if not url_input:
+                raise ValueError("กรุณาระบุ URL ที่ต้องการสรุป")
+            extracted_text, page_title = await extract_text_from_url(url_input)
+            if not extracted_text:
+                raise ValueError("ไม่พบเนื้อหาข้อความที่สามารถสรุปได้จาก URL นี้")
+            if not fallback_title:
+                fallback_title = f"สรุปเว็บ: {page_title}" if page_title else "สรุปเนื้อหาจากเว็บไซต์"
+        elif source_type == "audio":
+            if uploaded_path and uploaded_filename:
+                tr = await transcribe_audio_path_async(uploaded_path, uploaded_filename, language=language)
+                extracted_text = tr["transcript"]
+                transcript_meta = {
+                    "language": tr["language"],
+                    "duration_sec": tr["duration_sec"],
+                    "segments_count": len(tr["segments"]),
+                }
+                if not extracted_text:
+                    raise ValueError("ไม่พบเสียงพูดในไฟล์เสียงที่อัปโหลด")
+                if not fallback_title:
+                    fallback_title = f"สรุปเสียง: {Path(uploaded_filename).stem}"
+            else:
+                extracted_text = transcript_input or text_input
+                if not extracted_text:
+                    raise ValueError("กรุณาอัปโหลดไฟล์เสียงหรือบันทึกเสียงพูดก่อนสรุป")
+                if not fallback_title:
+                    fallback_title = "สรุปบันทึกเสียงการประชุม"
+
+        # Step 3: Call AI LLM
+        current_step = 3
+        tpl_html: Optional[str] = None
+        tpl_name: Optional[str] = None
+        if template_id:
+            with get_db() as db:
+                tpl_row = _load_accessible_template(db, template_id, user["id"])
+            if tpl_row:
+                tpl_html = tpl_row.get("content_html") or None
+                tpl_name = tpl_row.get("name") or None
+
+        cfg = get_effective_ai_config()
+        model_label = model_override or cfg["model"]
+        _update_bg_job(
+            job_id,
+            status="running",
+            step_index=3,
+            progress_pct=62,
+            step_detail=f"ส่งให้ AI LLM ({model_label}) วิเคราะห์เนื้อหา {len(extracted_text):,} ตัวอักษร...",
+        )
+
+        stored_source = extracted_text[:100_000]
+        input_preview = re.sub(r"\s+", " ", extracted_text).strip()[:300]
+        date_th = now_thai_date_str()
+        author_name = user.get("display_name") or user.get("username") or "ผู้จัดทำเอกสาร"
+        use_poonphol = is_poonphol_template(tpl_name, tpl_html) or (tone == "corporate_memo")
+        is_dual_sign = bool(tpl_html and "corp-sign-dual" in tpl_html)
+
+        system_prompt = build_summary_system_prompt(
+            mode=mode,
+            detail_level=detail_level,
+            tone=tone,
+            custom_prompt=custom_prompt,
+            template_html=tpl_html,
+            template_name=tpl_name,
+            cfg=cfg,
+            date_th=date_th,
+            author=author_name,
+        )
+
+        ai_res = await smart_summarize_text(
+            extracted_text=extracted_text,
+            system_prompt=system_prompt,
+            model=model_override,
+            detail_level=detail_level,
+            use_poonphol=use_poonphol,
+        )
+
+        # Step 4: Format A4 corporate HTML
+        current_step = 4
+        _update_bg_job(
+            job_id,
+            status="running",
+            step_index=4,
+            progress_pct=88,
+            step_detail=f"จัดรูปแบบเอกสาร A4 และหัวกระดาษองค์กร ({ai_res['model_used']})...",
+        )
+
+        summary_html = markdown_to_clean_html(ai_res["content"])
+        summary_html = summary_html.replace("{{date_th}}", date_th).replace("{{date}}", date_th).replace("{{author}}", author_name)
+        doc_title = title_input or extract_title_from_html(summary_html, fallback_title)
+        if use_poonphol:
+            summary_html = ensure_poonphol_structure(
+                summary_html,
+                title=doc_title,
+                date_th=date_th,
+                author=author_name,
+                dual_sign=is_dual_sign,
+            )
+        summary_text = html_to_plain_text(summary_html)
+        duration_sec = round(time.perf_counter() - t_start, 2)
+        ai_latency_ms = ai_res["latency_ms"]
+        model_used = ai_res["model_used"]
+
+        # Step 5: Save to database
+        current_step = 5
+        now = now_str()
+        with get_db() as db:
+            if folder_id is not None:
+                f_row = db.fetchone("SELECT id FROM folders WHERE id = ? AND user_id = ?", (folder_id, user["id"]))
+                if not f_row:
+                    folder_id = None
+
+            doc_id = db.insert(
+                """
+                INSERT INTO documents
+                    (user_id, folder_id, title, content_html, content_text, source_type, tags, page_orientation, is_shared, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'portrait', 0, ?, ?)
+                """,
+                (user["id"], folder_id, doc_title, summary_html, summary_text, source_type, mode, now, now),
+            )
+            if uploaded_file_record_id:
+                db.execute("UPDATE uploaded_files SET document_id = ? WHERE id = ?", (doc_id, uploaded_file_record_id))
+            db.insert(
+                """
+                INSERT INTO document_versions (document_id, version_number, title, content_html, created_at)
+                VALUES (?, 1, ?, ?, ?)
+                """,
+                (doc_id, doc_title, summary_html, now),
+            )
+            job_rec_id = db.insert(
+                """
+                INSERT INTO summary_jobs
+                    (user_id, document_id, source_type, input_preview, transcript_text, mode, prompt_used, model_name, status, duration_sec, error_msg, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, '', ?)
+                """,
+                (user["id"], doc_id, source_type, input_preview, stored_source, mode, system_prompt[:1500], model_used, duration_sec, now),
+            )
+
+        log_system_event(
+            user["id"],
+            f"summarize.bg.{source_type}",
+            200,
+            ai_latency_ms=ai_latency_ms,
+            details=f"job={job_id} doc_id={doc_id} mode={mode} model={model_used}",
+        )
+        _update_bg_job(
+            job_id,
+            status="completed",
+            step_index=5,
+            progress_pct=100,
+            step_label="สรุปและบันทึกเอกสาร A4 เรียบร้อยแล้ว",
+            step_detail=f"โมเดล {model_used} · ใช้เวลา {duration_sec} วิ",
+            document_id=doc_id,
+            result={
+                "document_id": doc_id,
+                "title": doc_title,
+                "model_used": model_used,
+                "ai_latency_ms": ai_latency_ms,
+                "duration_sec": duration_sec,
+                "summary_job_id": job_rec_id,
+                "transcript_meta": transcript_meta,
+            },
+        )
+    except Exception as exc:
+        log_system_event(user["id"], f"summarize.bg.{source_type}.failed", 500, details=f"job={job_id} err={exc}")
+        _update_bg_job(
+            job_id,
+            status="failed",
+            step_index=current_step,
+            progress_pct=min(95, current_step * 20),
+            step_label="เกิดข้อผิดพลาดระหว่างประมวลผล",
+            error_msg=str(exc),
+        )
+
+
+@app.post("/api/ai/test")
+async def api_test_ai_llm(user: dict[str, Any] = Depends(get_current_user)):
+    t0 = time.perf_counter()
+    try:
+        res = await call_ai_chat(
+            [{"role": "user", "content": "ตอบสั้นๆ 1 ประโยคเป็นภาษาไทยว่า ระบบ AI LLM ของ Sarup AI พร้อมทำงานแล้ว"}],
+            temperature=0.1,
+            max_tokens=64,
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        log_system_event(user["id"], "ai.test", 200, ai_latency_ms=elapsed_ms, details=f"model={res['model_used']}")
+        return {
+            "ok": True,
+            "model_used": res["model_used"],
+            "latency_ms": res["latency_ms"],
+            "reply": res["content"],
+        }
+    except Exception as exc:
+        log_system_event(user["id"], "ai.test.failed", 502, details=str(exc))
+        raise HTTPException(status_code=502, detail=f"ทดสอบ AI LLM ไม่สำเร็จ: {exc}")
+
+
+@app.post("/api/jobs/transcribe")
+async def api_start_transcribe_job(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    form = await request.form()
+    upload = form.get("file")
+    language = str(form.get("language") or "auto").strip().lower()
+    if upload is None or not hasattr(upload, "read"):
+        raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์เสียง (file)")
+
+    filename = getattr(upload, "filename", "") or "recording.mp3"
+    saved = await _persist_upload_stream(upload, user["id"], file_type="audio", max_bytes=MAX_UPLOAD_BYTES)
+    job = _create_bg_job(
+        user["id"],
+        "transcribe",
+        f"ถอดเสียง: {filename}",
+        [
+            "รับและบันทึกไฟล์เสียงบนเซิร์ฟเวอร์",
+            "แปลงไฟล์และถอดเสียงด้วย Whisper",
+            "พร้อมตรวจสอบข้อความ",
+        ],
+    )
+    _spawn_bg_task(_run_bg_transcribe_job(job["id"], user["id"], saved["path"], filename, language))
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/jobs/summarize")
+async def api_start_summarize_job(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    content_type = (request.headers.get("content-type") or "").lower()
+    source_type = "text"
+    mode = "executive"
+    detail_level = "deep"
+    tone = "human_natural"
+    language = "auto"
+    text_input = ""
+    url_input = ""
+    transcript_input = ""
+    custom_prompt = ""
+    title_input = ""
+    folder_id: Optional[int] = None
+    template_id: Optional[int] = None
+    model_override: Optional[str] = None
+    uploaded_filename = ""
+    uploaded_path = ""
+    uploaded_file_record_id: Optional[int] = None
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        source_type = str(form.get("source_type") or "text").strip().lower()
+        mode = str(form.get("mode") or "executive").strip().lower()
+        detail_level = str(form.get("detail_level") or "deep").strip().lower()
+        tone = str(form.get("tone") or "human_natural").strip().lower()
+        language = str(form.get("language") or "auto").strip().lower()
+        text_input = str(form.get("text") or "").strip()
+        url_input = str(form.get("url") or "").strip()
+        transcript_input = str(form.get("transcript") or "").strip()
+        custom_prompt = str(form.get("custom_prompt") or "").strip()
+        title_input = str(form.get("title") or "").strip()
+        model_override = str(form.get("model") or "").strip() or None
+        raw_fid = str(form.get("folder_id") or "").strip()
+        if raw_fid.isdigit():
+            folder_id = int(raw_fid)
+        raw_tid = str(form.get("template_id") or "").strip()
+        if raw_tid.isdigit():
+            template_id = int(raw_tid)
+        upload = form.get("file")
+        if upload is not None and hasattr(upload, "read"):
+            uploaded_filename = getattr(upload, "filename", "") or ""
+            ftype = "audio" if source_type == "audio" else "document"
+            saved_rec = await _persist_upload_stream(upload, user["id"], file_type=ftype, max_bytes=MAX_UPLOAD_BYTES)
+            uploaded_file_record_id = saved_rec["id"]
+            uploaded_path = saved_rec["path"]
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบคำขอไม่ถูกต้อง")
+        source_type = str(body.get("source_type") or "text").strip().lower()
+        mode = str(body.get("mode") or "executive").strip().lower()
+        detail_level = str(body.get("detail_level") or "deep").strip().lower()
+        tone = str(body.get("tone") or "human_natural").strip().lower()
+        language = str(body.get("language") or "auto").strip().lower()
+        text_input = str(body.get("text") or "").strip()
+        url_input = str(body.get("url") or "").strip()
+        transcript_input = str(body.get("transcript") or "").strip()
+        custom_prompt = str(body.get("custom_prompt") or "").strip()
+        title_input = str(body.get("title") or "").strip()
+        model_override = str(body.get("model") or "").strip() or None
+        if body.get("folder_id") not in (None, "", 0, "0"):
+            try:
+                folder_id = int(body["folder_id"])
+            except (TypeError, ValueError):
+                folder_id = None
+        if body.get("template_id") not in (None, "", 0, "0"):
+            try:
+                template_id = int(body["template_id"])
+            except (TypeError, ValueError):
+                template_id = None
+
+    if source_type not in ("text", "file", "url", "audio"):
+        raise HTTPException(status_code=400, detail="source_type ไม่ถูกต้อง")
+
+    step2_label = (
+        "แปลงและถอดเสียงด้วย Whisper"
+        if (source_type == "audio" and uploaded_path)
+        else "ดึงข้อความจากเอกสาร / ต้นฉบับ"
+    )
+    job_title = title_input or (f"สรุป: {uploaded_filename}" if uploaded_filename else f"สรุปเนื้อหา ({source_type})")
+    job = _create_bg_job(
+        user["id"],
+        "summarize",
+        job_title,
+        [
+            "รับไฟล์และเตรียมข้อมูลต้นฉบับ",
+            step2_label,
+            "ส่งให้ AI LLM วิเคราะห์และสรุปเนื้อหา",
+            "จัดรูปแบบหัวกระดาษและโครงสร้าง A4",
+            "บันทึกเอกสารเรียบร้อย",
+        ],
+    )
+    _spawn_bg_task(
+        _run_bg_summarize_job(
+            job["id"],
+            dict(user),
+            {
+                "source_type": source_type,
+                "mode": mode if mode in ("executive", "bullets", "meeting", "custom") else "executive",
+                "detail_level": detail_level if detail_level in ("concise", "standard", "deep") else "deep",
+                "tone": tone if tone in ("human_natural", "corporate_memo", "executive", "team", "academic") else "human_natural",
+                "language": language,
+                "text_input": text_input,
+                "url_input": url_input,
+                "transcript_input": transcript_input,
+                "custom_prompt": custom_prompt,
+                "title_input": title_input,
+                "folder_id": folder_id,
+                "template_id": template_id,
+                "model_override": model_override,
+                "uploaded_filename": uploaded_filename,
+                "uploaded_path": uploaded_path,
+                "uploaded_file_record_id": uploaded_file_record_id,
+            },
+        )
+    )
+    return {"ok": True, "job": job}
+
+
+@app.get("/api/jobs")
+def api_list_bg_jobs(user: dict[str, Any] = Depends(get_current_user)):
+    with get_db() as db:
+        rows = db.fetchall(
+            "SELECT * FROM background_jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT 15",
+            (user["id"],),
+        )
+    return {"ok": True, "jobs": [_serialize_bg_job(r) for r in rows]}
+
+
+@app.get("/api/jobs/{job_id}")
+def api_get_bg_job(job_id: str, user: dict[str, Any] = Depends(get_current_user)):
+    with get_db() as db:
+        row = db.fetchone("SELECT * FROM background_jobs WHERE id = ?", (job_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบงานประมวลผลนี้")
+    if row["user_id"] != user["id"] and user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์ดูงานนี้")
+    return {"ok": True, "job": _serialize_bg_job(row)}
 
 
 # ---------------------------------------------------------------------------

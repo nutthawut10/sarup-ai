@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <!-- Status Pill (Minimalist Top Notification) -->
@@ -169,6 +169,10 @@
           <span class="topbar-subtitle" id="topbar-subtitle">วางข้อความ อัปโหลดไฟล์เอกสาร ลิงก์เว็บ หรือไฟล์เสียงทุกฟอร์แมต</span>
         </div>
         <div class="topbar-right">
+          <button type="button" class="bg-job-pill hidden" id="topbar-bg-job-pill" title="งานกำลังประมวลผลเบื้องหลัง">
+            <span class="bg-pill-dot"></span>
+            <span id="topbar-bg-job-text">กำลังประมวลผล 0%</span>
+          </button>
           <button type="button" class="health-pill" id="btn-topbar-health" title="ตรวจสอบสถานะระบบ 3 จุด">
             <span class="health-dot" id="topbar-health-dot"></span>
             <span id="topbar-health-text">กำลังตรวจระบบ...</span>
@@ -187,6 +191,27 @@
 
         <!-- ==================== PAGE 1: AI SUMMARIZER HUB ==================== -->
         <section id="page-summarize" class="page-section active">
+          <!-- Background Process & Live Progress Stepper Card -->
+          <div id="bg-job-card" class="surface-card bg-job-card hidden">
+            <div class="bg-job-head">
+              <div class="bg-job-head-left">
+                <span class="status-pill" id="bg-job-status-pill">กำลังทำงาน</span>
+                <strong class="bg-job-title" id="bg-job-title">กำลังประมวลผลเบื้องหลัง...</strong>
+              </div>
+              <div class="bg-job-head-right">
+                <span class="mono-text meta-hint" id="bg-job-elapsed">00:00</span>
+                <span class="mono-text bg-job-pct" id="bg-job-pct">0%</span>
+                <button type="button" class="btn-primary xs hidden" id="btn-bg-job-open-doc">เปิดเอกสาร A4</button>
+                <button type="button" class="btn-ghost xs" id="btn-bg-job-dismiss">ซ่อน</button>
+              </div>
+            </div>
+            <div class="bg-progress-track">
+              <div class="bg-progress-fill" id="bg-progress-fill" style="width: 0%;"></div>
+            </div>
+            <div class="bg-steps-list" id="bg-steps-list"></div>
+            <div class="bg-job-error hidden" id="bg-job-error"></div>
+          </div>
+
           <div class="summarize-grid">
             <div class="surface-card sum-input-card">
               <div class="card-header-row">
@@ -660,7 +685,10 @@
               <h3 class="section-heading">สถานะระบบ 3 จุดแบบเรียลไทม์</h3>
               <p class="card-desc">Web Backend, ฐานข้อมูล db.nutthawut.dev และ AI Gateway ai.nutthawut.dev</p>
             </div>
-            <button type="button" class="btn-outline sm" id="btn-refresh-health">ตรวจสอบใหม่</button>
+            <div class="health-head-actions">
+              <button type="button" class="btn-primary sm" id="btn-test-ai-llm">ทดสอบ AI LLM จริง</button>
+              <button type="button" class="btn-outline sm" id="btn-refresh-health">ตรวจสอบใหม่</button>
+            </div>
           </div>
 
           <div class="health-cards-grid">
@@ -1156,6 +1184,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

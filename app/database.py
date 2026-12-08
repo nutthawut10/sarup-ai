@@ -747,6 +747,27 @@ def _mysql_ddl() -> list[str]:
             CONSTRAINT fk_uploads_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """,
+        """
+        CREATE TABLE IF NOT EXISTS background_jobs (
+            id VARCHAR(36) PRIMARY KEY,
+            user_id INT NOT NULL,
+            job_type VARCHAR(32) NOT NULL DEFAULT 'summarize',
+            title VARCHAR(500) DEFAULT '',
+            status VARCHAR(24) NOT NULL DEFAULT 'queued',
+            step_index INT NOT NULL DEFAULT 0,
+            total_steps INT NOT NULL DEFAULT 5,
+            step_label VARCHAR(255) DEFAULT '',
+            progress_pct INT NOT NULL DEFAULT 0,
+            steps_json LONGTEXT,
+            result_json LONGTEXT,
+            error_msg TEXT,
+            document_id INT NULL,
+            created_at VARCHAR(32) NOT NULL,
+            updated_at VARCHAR(32) NOT NULL,
+            INDEX idx_bg_jobs_user (user_id, created_at),
+            CONSTRAINT fk_bg_jobs_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """,
     ]
 
 
@@ -867,6 +888,26 @@ def _sqlite_ddl() -> list[str]:
             size_bytes INTEGER NOT NULL DEFAULT 0,
             document_id INTEGER NULL,
             created_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS background_jobs (
+            id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            job_type TEXT NOT NULL DEFAULT 'summarize',
+            title TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'queued',
+            step_index INTEGER NOT NULL DEFAULT 0,
+            total_steps INTEGER NOT NULL DEFAULT 5,
+            step_label TEXT DEFAULT '',
+            progress_pct INTEGER NOT NULL DEFAULT 0,
+            steps_json TEXT,
+            result_json TEXT,
+            error_msg TEXT,
+            document_id INTEGER NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         )
         """,

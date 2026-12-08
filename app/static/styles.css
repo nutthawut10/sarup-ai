@@ -2359,3 +2359,209 @@ table.corp-table td {
   .upload-item-card { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px; }
   .upload-item-actions { width: 100%; justify-content: flex-end; }
 }
+
+/* ==================== BACKGROUND PROCESS & PROGRESS STEPPER ==================== */
+.bg-job-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 122, 94, 0.28);
+  background: rgba(0, 122, 94, 0.08);
+  color: #007A5E;
+  font-size: 0.77rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+[data-theme="dark"] .bg-job-pill {
+  background: rgba(52, 211, 153, 0.14);
+  color: #34D399;
+  border-color: rgba(52, 211, 153, 0.3);
+}
+
+.bg-pill-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: bgPulse 1.3s ease-in-out infinite;
+}
+
+@keyframes bgPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.8); }
+}
+
+.bg-job-card {
+  margin-bottom: 16px;
+  border-color: rgba(0, 122, 94, 0.25);
+}
+
+.bg-job-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.bg-job-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bg-job-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bg-job-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.bg-job-pct {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #007A5E;
+}
+
+.bg-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+
+.bg-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #007A5E;
+  transition: width 0.35s ease;
+}
+
+.bg-progress-fill.err {
+  background: var(--danger);
+}
+
+.bg-steps-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.bg-step-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  font-size: 0.78rem;
+  min-width: 0;
+}
+
+.bg-step-item.running {
+  border-color: rgba(0, 122, 94, 0.45);
+  background: rgba(0, 122, 94, 0.06);
+}
+
+.bg-step-item.done {
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.bg-step-item.error {
+  border-color: rgba(220, 38, 38, 0.4);
+  background: var(--danger-soft);
+}
+
+.bg-step-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.68rem;
+  font-weight: 700;
+  flex-shrink: 0;
+  margin-top: 1px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+}
+
+.bg-step-item.running .bg-step-icon {
+  background: #007A5E;
+  color: #FFFFFF;
+  animation: bgPulse 1.2s ease-in-out infinite;
+}
+
+.bg-step-item.done .bg-step-icon {
+  background: var(--ok);
+  color: #FFFFFF;
+}
+
+.bg-step-item.error .bg-step-icon {
+  background: var(--danger);
+  color: #FFFFFF;
+}
+
+.bg-step-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.bg-step-label {
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.bg-step-detail {
+  font-size: 0.71rem;
+  color: var(--text-muted);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+.bg-job-error {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 0.8rem;
+}
+
+.health-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 520px) {
+  .bg-steps-list { grid-template-columns: minmax(0, 1fr); }
+  .bg-job-head { flex-direction: column; align-items: stretch; }
+  .bg-job-head-right { justify-content: space-between; }
+  .bg-job-pill { padding: 4px 8px; font-size: 0.71rem; }
+  .health-head-actions { width: 100%; }
+  .health-head-actions button { flex: 1 1 auto; justify-content: center; }
+}

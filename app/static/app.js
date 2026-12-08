@@ -24,6 +24,10 @@
     uploadsFilterType: '',
     selectedUploadIds: new Set(),
     docsSubtab: 'docs',
+    activeBgJob: null,
+    bgPollTimer: null,
+    bgElapsedTimer: null,
+    bgStartMs: 0,
 
     activeFolderId: '',
     docsSearch: '',
@@ -332,6 +336,7 @@
       loadDocuments(),
       loadTemplates(),
       loadHealth(),
+      resumePendingBgJob(),
     ]);
   }
 
@@ -685,22 +690,20 @@
       const lang = $('audio-transcribe-lang').value || 'auto';
       if (lang) fd.append('language', lang);
 
-      const res = await uploadWithProgress('/api/audio/transcribe', fd, (pct, loaded, total) => {
+      const res = await uploadWithProgress('/api/jobs/transcribe', fd, (pct, loaded, total) => {
         if (pct < 100) {
           const label = `กำลังอัปโหลดไฟล์เสียง ${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})...`;
           showIsland(label, 'loading');
           $('audio-status-line').textContent = label;
+          showUploadProgressOnBgCard(`ถอดเสียง: ${state.selectedAudioFile.name}`, pct, loaded, total);
         } else {
-          showIsland('อัปโหลดครบแล้ว กำลังแปลงและถอดเสียงด้วย Whisper...', 'loading');
-          $('audio-status-line').textContent = 'อัปโหลดครบ 100% — กำลังถอดเสียงด้วย Whisper กรุณารอสักครู่...';
+          showIsland('อัปโหลดครบแล้ว กำลังประมวลผลเบื้องหลังด้วย Whisper...', 'loading');
+          $('audio-status-line').textContent = 'อัปโหลดครบ 100% — ระบบกำลังถอดเสียงเบื้องหลัง สามารถใช้งานหน้าอื่นรอได้';
         }
       });
-      const transcript = res?.transcript || '';
-      $('sum-audio-transcript').value = transcript;
-      const dur = res?.duration_sec ? `${Math.round(res.duration_sec)} วินาที` : '';
-      const detected = res?.language ? `ภาษา: ${res.language}` : '';
-      $('audio-status-line').textContent = `ถอดเสียงสำเร็จ ${[detected, dur].filter(Boolean).join(' · ')} — ตรวจสอบ/แก้ไขข้อความด้านล่างแล้วกดสรุปได้เลย`;
-      showIsland('ถอดเสียงเรียบร้อยแล้ว', 'success', 3000);
+      if (res?.job?.id) {
+        startTrackingBgJob(res.job);
+      }
     } catch (err) {
       $('audio-status-line').textContent = `ถอดเสียงไม่สำเร็จ: ${err.message}`;
       showIsland(`ถอดเสียงไม่สำเร็จ: ${err.message}`, 'error', 4500);
@@ -889,29 +892,25 @@
     try {
       let res;
       if (requestOpts.body instanceof FormData) {
-        res = await uploadWithProgress('/api/summarize', requestOpts.body, (pct, loaded, total) => {
+        const upFile = state.selectedAudioFile || state.selectedFile;
+        const jobLabel = title || (upFile ? `สรุป: ${upFile.name}` : 'สรุปเนื้อหาด้วย AI');
+        res = await uploadWithProgress('/api/jobs/summarize', requestOpts.body, (pct, loaded, total) => {
           if (pct < 100) {
             showIsland(`กำลังอัปโหลดไฟล์ ${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})...`, 'loading');
+            showUploadProgressOnBgCard(jobLabel, pct, loaded, total);
           } else {
-            showIsland(loadingLabel, 'loading');
+            showIsland('อัปโหลดครบแล้ว กำลังเริ่มงานประมวลผลเบื้องหลัง...', 'loading');
           }
         });
       } else {
-        res = await api('/api/summarize', requestOpts);
+        res = await api('/api/jobs/summarize', requestOpts);
       }
-      const doc = res?.document || res;
-      if (doc && res?.job?.transcript_text && !doc.transcript_text) {
-        doc.transcript_text = res.job.transcript_text;
-      }
-      const ms = res?.ai_latency_ms ? ` (${Math.round(res.ai_latency_ms)} ms)` : '';
-      showIsland(`สรุปเนื้อหาสำเร็จ${ms}`, 'success', 3200);
-      loadDocuments();
-      if (doc && doc.id) {
-        loadDocIntoEditor(doc);
-        navigateTo('editor');
+      if (res?.job?.id) {
+        startTrackingBgJob(res.job);
+        showIsland('เริ่มประมวลผลเบื้องหลังแล้ว — ดูความคืบหน้าทีละขั้นตอนด้านบน', 'info', 3000);
       }
     } catch (err) {
-      showIsland(`สรุปไม่สำเร็จ: ${err.message}`, 'error', 4800);
+      showIsland(`เริ่มงานสรุปไม่สำเร็จ: ${err.message}`, 'error', 4800);
     } finally {
       btn.disabled = false;
     }
@@ -2512,6 +2511,24 @@
     });
 
     // Admin
+    $('btn-test-ai-llm')?.addEventListener('click', runLiveAiLlmTest);
+    $('btn-bg-job-dismiss')?.addEventListener('click', () => {
+      $('bg-job-card')?.classList.add('hidden');
+    });
+    $('btn-bg-job-open-doc')?.addEventListener('click', () => {
+      const docId = state.activeBgJob?.document_id || state.activeBgJob?.result?.document_id;
+      if (docId) openDocumentById(docId);
+    });
+    $('topbar-bg-job-pill')?.addEventListener('click', () => {
+      const docId = state.activeBgJob?.document_id || state.activeBgJob?.result?.document_id;
+      if (state.activeBgJob?.status === 'completed' && docId) {
+        openDocumentById(docId);
+      } else {
+        navigateTo('summarize');
+        $('bg-job-card')?.classList.remove('hidden');
+      }
+    });
+
     $('btn-refresh-health')?.addEventListener('click', () => {
       showIsland('กำลังตรวจสอบสถานะระบบ 3 จุด...', 'loading');
       loadHealth().then(() => showIsland('อัปเดตสถานะระบบแล้ว', 'success', 1800));
@@ -2789,6 +2806,228 @@
       loadUploads(true);
     } catch (err) {
       showIsland(`ลบไฟล์ไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  /* ==================== BACKGROUND PROCESS & LIVE PROGRESS STEPPER ==================== */
+  function formatElapsedSec(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
+
+  function showUploadProgressOnBgCard(title, pct, loaded, total) {
+    const card = $('bg-job-card');
+    if (!card) return;
+    card.classList.remove('hidden');
+    $('bg-job-title').textContent = title || 'กำลังอัปโหลดไฟล์...';
+    const pill = $('bg-job-status-pill');
+    if (pill) {
+      pill.textContent = 'กำลังอัปโหลด';
+      pill.className = 'status-pill';
+    }
+    $('bg-job-pct').textContent = `${pct}%`;
+    $('bg-progress-fill').style.width = `${pct}%`;
+    $('bg-progress-fill').classList.remove('err');
+    $('bg-job-error')?.classList.add('hidden');
+    $('btn-bg-job-open-doc')?.classList.add('hidden');
+    $('bg-steps-list').innerHTML = `
+      <div class="bg-step-item running">
+        <span class="bg-step-icon">↑</span>
+        <div class="bg-step-body">
+          <div class="bg-step-label">กำลังอัปโหลดไฟล์ขึ้นเซิร์ฟเวอร์</div>
+          <div class="bg-step-detail">${formatBytes(loaded)} / ${formatBytes(total)} (${pct}%)</div>
+        </div>
+      </div>
+    `;
+    const topPill = $('topbar-bg-job-pill');
+    if (topPill) {
+      topPill.classList.remove('hidden');
+      $('topbar-bg-job-text').textContent = `อัปโหลด ${pct}%`;
+    }
+  }
+
+  function renderBgJob(job) {
+    if (!job) return;
+    state.activeBgJob = job;
+    const card = $('bg-job-card');
+    if (card) card.classList.remove('hidden');
+
+    $('bg-job-title').textContent = job.title || 'งานประมวลผลเบื้องหลัง';
+    const pct = Math.max(0, Math.min(100, Number(job.progress_pct || 0)));
+    $('bg-job-pct').textContent = `${pct}%`;
+    const fill = $('bg-progress-fill');
+    if (fill) {
+      fill.style.width = `${pct}%`;
+      fill.classList.toggle('err', job.status === 'failed');
+    }
+
+    const pill = $('bg-job-status-pill');
+    if (pill) {
+      if (job.status === 'completed') {
+        pill.textContent = 'เสร็จสมบูรณ์';
+        pill.className = 'status-pill ok';
+      } else if (job.status === 'failed') {
+        pill.textContent = 'ผิดพลาด';
+        pill.className = 'status-pill err';
+      } else {
+        pill.textContent = `ขั้นตอน ${job.step_index || 1}/${job.total_steps || 5}`;
+        pill.className = 'status-pill';
+      }
+    }
+
+    const docId = job.document_id || job.result?.document_id;
+    $('btn-bg-job-open-doc')?.classList.toggle('hidden', !(job.status === 'completed' && docId));
+
+    const errBox = $('bg-job-error');
+    if (errBox) {
+      if (job.status === 'failed' && job.error_msg) {
+        errBox.textContent = `รายละเอียดข้อผิดพลาด: ${job.error_msg}`;
+        errBox.classList.remove('hidden');
+      } else {
+        errBox.classList.add('hidden');
+      }
+    }
+
+    const steps = Array.isArray(job.steps) ? job.steps : [];
+    const listEl = $('bg-steps-list');
+    if (listEl) {
+      listEl.innerHTML = steps
+        .map((s) => {
+          const st = s.status || 'pending';
+          const ico = st === 'done' ? '✓' : st === 'error' ? '!' : String(s.step || '');
+          const detailHtml = s.detail ? `<div class="bg-step-detail">${escapeHtml(s.detail)}</div>` : '';
+          return `
+            <div class="bg-step-item ${escapeHtml(st)}">
+              <span class="bg-step-icon">${ico}</span>
+              <div class="bg-step-body">
+                <div class="bg-step-label">${escapeHtml(s.label || '')}</div>
+                ${detailHtml}
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    const topPill = $('topbar-bg-job-pill');
+    if (topPill) {
+      if (job.status === 'running' || job.status === 'queued') {
+        topPill.classList.remove('hidden');
+        $('topbar-bg-job-text').textContent = `${job.job_type === 'transcribe' ? 'ถอดเสียง' : 'กำลังสรุป'} ${pct}%`;
+      } else if (job.status === 'completed' && docId) {
+        topPill.classList.remove('hidden');
+        $('topbar-bg-job-text').textContent = 'สรุปเสร็จแล้ว · เปิด A4';
+      } else {
+        topPill.classList.add('hidden');
+      }
+    }
+  }
+
+  function stopBgJobTimers() {
+    if (state.bgPollTimer) {
+      clearInterval(state.bgPollTimer);
+      state.bgPollTimer = null;
+    }
+    if (state.bgElapsedTimer) {
+      clearInterval(state.bgElapsedTimer);
+      state.bgElapsedTimer = null;
+    }
+  }
+
+  function startTrackingBgJob(job) {
+    stopBgJobTimers();
+    state.bgStartMs = Date.now();
+    try {
+      localStorage.setItem('sarup_active_job_id', job.id);
+    } catch (_) {}
+    renderBgJob(job);
+
+    state.bgElapsedTimer = setInterval(() => {
+      const el = $('bg-job-elapsed');
+      if (el) el.textContent = formatElapsedSec((Date.now() - state.bgStartMs) / 1000);
+    }, 1000);
+
+    const pollOnce = async () => {
+      try {
+        const res = await api(`/api/jobs/${encodeURIComponent(job.id)}`);
+        const latest = res?.job;
+        if (!latest) return;
+        renderBgJob(latest);
+
+        if (latest.status === 'completed') {
+          stopBgJobTimers();
+          try {
+            localStorage.removeItem('sarup_active_job_id');
+          } catch (_) {}
+          loadDocuments(true);
+          loadUploads(true);
+
+          if (latest.job_type === 'transcribe') {
+            const tr = latest.result?.transcript || '';
+            if ($('sum-audio-transcript')) $('sum-audio-transcript').value = tr;
+            const dur = latest.result?.duration_sec ? `${Math.round(latest.result.duration_sec)} วินาที` : '';
+            const detected = latest.result?.language ? `ภาษา: ${latest.result.language}` : '';
+            if ($('audio-status-line')) {
+              $('audio-status-line').textContent = `ถอดเสียงสำเร็จ ${[detected, dur].filter(Boolean).join(' · ')} — ตรวจสอบข้อความแล้วกดสรุปได้เลย`;
+            }
+            showIsland('ถอดเสียงเบื้องหลังเรียบร้อยแล้ว', 'success', 3500);
+          } else {
+            const docId = latest.document_id || latest.result?.document_id;
+            const modelUsed = latest.result?.model_used ? ` (${latest.result.model_used})` : '';
+            showIsland(`สรุปเอกสาร A4 สำเร็จ${modelUsed}`, 'success', 4000);
+            if (docId && state.currentPage === 'summarize') {
+              openDocumentById(docId);
+            }
+          }
+        } else if (latest.status === 'failed') {
+          stopBgJobTimers();
+          try {
+            localStorage.removeItem('sarup_active_job_id');
+          } catch (_) {}
+          showIsland(`งานเบื้องหลังไม่สำเร็จ: ${latest.error_msg || 'Unknown error'}`, 'error', 5000);
+        }
+      } catch (_) {}
+    };
+
+    state.bgPollTimer = setInterval(pollOnce, 1200);
+    pollOnce();
+  }
+
+  async function resumePendingBgJob() {
+    try {
+      const savedId = localStorage.getItem('sarup_active_job_id');
+      if (!savedId) return;
+      const res = await api(`/api/jobs/${encodeURIComponent(savedId)}`);
+      if (res?.job) {
+        if (res.job.status === 'running' || res.job.status === 'queued') {
+          startTrackingBgJob(res.job);
+        } else {
+          renderBgJob(res.job);
+          localStorage.removeItem('sarup_active_job_id');
+        }
+      }
+    } catch (_) {
+      try {
+        localStorage.removeItem('sarup_active_job_id');
+      } catch (__) {}
+    }
+  }
+
+  async function runLiveAiLlmTest() {
+    const btn = $('btn-test-ai-llm');
+    if (btn) btn.disabled = true;
+    showIsland('กำลังส่งคำสั่งทดสอบ AI LLM จริง (ai.nutthawut.dev)...', 'loading');
+    try {
+      const res = await api('/api/ai/test', { method: 'POST' });
+      const ms = Math.round(res?.latency_ms || 0);
+      showIsland(`AI LLM ทำงานปกติ! โมเดล ${res?.model_used} (${ms} ms): "${res?.reply || 'OK'}"`, 'success', 6000);
+      loadHealth();
+    } catch (err) {
+      showIsland(`ทดสอบ AI LLM ไม่ผ่าน: ${err.message}`, 'error', 6000);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
