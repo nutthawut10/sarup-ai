@@ -1,3 +1,4 @@
+import base64
 import html as html_lib
 import re
 import sqlite3
@@ -91,9 +92,28 @@ def _safe_hex_color(val: Any, default: str) -> str:
     return default
 
 
+_DEFAULT_LOGO_DATA_URL_CACHE: Optional[str] = None
+
+
+def get_default_logo_data_url() -> str:
+    global _DEFAULT_LOGO_DATA_URL_CACHE
+    if _DEFAULT_LOGO_DATA_URL_CACHE is not None:
+        return _DEFAULT_LOGO_DATA_URL_CACHE
+    try:
+        logo_path = Path(__file__).resolve().parent / "static" / "poonphol-cook-logo.png"
+        if logo_path.is_file():
+            raw = logo_path.read_bytes()
+            _DEFAULT_LOGO_DATA_URL_CACHE = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+            return _DEFAULT_LOGO_DATA_URL_CACHE
+    except OSError:
+        pass
+    _DEFAULT_LOGO_DATA_URL_CACHE = ""
+    return ""
+
+
 def build_corporate_letterhead_html(branding: Optional[dict[str, Any]] = None) -> str:
     b = branding or DEFAULT_BRANDING
-    logo_url = str(b.get("logo_data_url") or "").strip()
+    logo_url = str(b.get("logo_data_url") or "").strip() or get_default_logo_data_url()
     try:
         logo_h = max(24, min(72, int(b.get("logo_height") or 42)))
     except (TypeError, ValueError):
@@ -104,7 +124,7 @@ def build_corporate_letterhead_html(branding: Optional[dict[str, Any]] = None) -
     if logo_url.startswith("data:image/"):
         safe_src = html_lib.escape(logo_url, quote=True)
         logo_inner = (
-            f'<img src="{safe_src}" alt="Corporate Logo" class="corp-logo-img" '
+            f'<img src="{safe_src}" alt="Poonphol Group | กุ๊ก COOK" class="corp-logo-img" '
             f'style="height: {logo_h}px; width: auto; max-width: 280px; object-fit: contain;" />'
         )
     else:
