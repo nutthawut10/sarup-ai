@@ -37,6 +37,8 @@
     sumMode: 'executive',
     selectedFile: null,
     selectedAudioFile: null,
+    reusedFileUpload: null,
+    reusedAudioUpload: null,
     audioPreviewUrl: null,
     recognition: null,
     isRecording: false,
@@ -336,6 +338,7 @@
       loadDocuments(),
       loadTemplates(),
       loadHealth(),
+      loadUploads(true),
       resumePendingBgJob(),
     ]);
   }
@@ -628,6 +631,8 @@
       return;
     }
     state.selectedFile = file;
+    state.reusedFileUpload = null;
+    if ($('reuse-file-select')) $('reuse-file-select').value = '';
     const ext = (file.name.split('.').pop() || 'FILE').toUpperCase();
     $('selected-file-ext').textContent = ext;
     $('selected-file-name').textContent = file.name;
@@ -637,8 +642,52 @@
 
   function clearSelectedFile() {
     state.selectedFile = null;
+    state.reusedFileUpload = null;
     $('sum-file-input').value = '';
+    if ($('reuse-file-select')) $('reuse-file-select').value = '';
     $('selected-file-card').classList.add('hidden');
+  }
+
+  function selectReusedUpload(uploadObj, switchView = false) {
+    if (!uploadObj || !uploadObj.id) return;
+    const isAudio = uploadObj.file_type === 'audio';
+    const ext = (uploadObj.original_name?.split('.').pop() || (isAudio ? 'AUDIO' : 'FILE')).toUpperCase().slice(0, 6);
+    if (isAudio) {
+      if (state.audioPreviewUrl) {
+        URL.revokeObjectURL(state.audioPreviewUrl);
+        state.audioPreviewUrl = null;
+      }
+      state.selectedAudioFile = null;
+      state.reusedAudioUpload = uploadObj;
+      $('sum-audio-file-input').value = '';
+      if ($('reuse-audio-select')) $('reuse-audio-select').value = String(uploadObj.id);
+      $('selected-audio-ext').textContent = ext;
+      $('selected-audio-name').textContent = `${uploadObj.original_name} (ไฟล์บนเซิร์ฟเวอร์)`;
+      $('selected-audio-size').textContent = `${formatBytes(uploadObj.size_bytes || 0)} · พร้อมวิเคราะห์ทันที`;
+      $('audio-preview-player').src = `/api/uploads/${uploadObj.id}/download`;
+      $('selected-audio-card').classList.remove('hidden');
+      $('sum-audio-transcript').value = '';
+      $('audio-status-line').textContent = `เลือกไฟล์เดิม "${uploadObj.original_name}" แล้ว — กด "ถอดเสียงก่อนสรุป" หรือกดปุ่มสรุปด้านขวาได้ทันที (ไม่ต้องอัปโหลดใหม่)`;
+      if (switchView) {
+        navigateTo('summarize');
+        setSumSource('audio');
+        showIsland(`นำไฟล์เสียง "${uploadObj.original_name}" กลับมาพร้อมวิเคราะห์แล้ว`, 'success', 3200);
+      }
+    } else {
+      state.selectedFile = null;
+      state.reusedFileUpload = uploadObj;
+      $('sum-file-input').value = '';
+      if ($('reuse-file-select')) $('reuse-file-select').value = String(uploadObj.id);
+      $('selected-file-ext').textContent = ext;
+      $('selected-file-name').textContent = `${uploadObj.original_name} (ไฟล์บนเซิร์ฟเวอร์)`;
+      $('selected-file-size').textContent = `${formatBytes(uploadObj.size_bytes || 0)} · พร้อมวิเคราะห์ทันที`;
+      $('selected-file-card').classList.remove('hidden');
+      if (switchView) {
+        navigateTo('summarize');
+        setSumSource('file');
+        showIsland(`นำไฟล์ "${uploadObj.original_name}" กลับมาพร้อมวิเคราะห์แล้ว`, 'success', 3200);
+      }
+    }
   }
 
   /* All-Format Audio Upload & Transcribe First (v2) */
@@ -652,6 +701,8 @@
       URL.revokeObjectURL(state.audioPreviewUrl);
     }
     state.selectedAudioFile = file;
+    state.reusedAudioUpload = null;
+    if ($('reuse-audio-select')) $('reuse-audio-select').value = '';
     state.audioPreviewUrl = URL.createObjectURL(file);
 
     const ext = (file.name.split('.').pop() || 'AUDIO').toUpperCase();
@@ -669,38 +720,47 @@
       state.audioPreviewUrl = null;
     }
     state.selectedAudioFile = null;
+    state.reusedAudioUpload = null;
     $('sum-audio-file-input').value = '';
+    if ($('reuse-audio-select')) $('reuse-audio-select').value = '';
     $('audio-preview-player').removeAttribute('src');
     $('selected-audio-card').classList.add('hidden');
   }
 
   async function transcribeAudioFirst() {
-    if (!state.selectedAudioFile) {
+    if (!state.selectedAudioFile && !state.reusedAudioUpload) {
       showIsland('กรุณาเลือกไฟล์เสียงก่อนถอดเสียง', 'error');
       return;
     }
     const btn = $('btn-transcribe-first');
     btn.disabled = true;
-    showIsland('กำลังแปลงและถอดเสียงด้วย Whisper...', 'loading');
-    $('audio-status-line').textContent = 'กำลังถอดเสียงไฟล์ที่อัปโหลด กรุณารอสักครู่...';
+    showIsland('กำลังส่งงานถอดเสียงไปที่ Colab GPU (ai.nutthawut.dev)...', 'loading');
+    $('audio-status-line').textContent = 'กำลังเริ่มงานถอดเสียงเบื้องหลังด้วย Whisper...';
 
     try {
-      const fd = new FormData();
-      fd.append('file', state.selectedAudioFile);
       const lang = $('audio-transcribe-lang').value || 'auto';
-      if (lang) fd.append('language', lang);
-
-      const res = await uploadWithProgress('/api/jobs/transcribe', fd, (pct, loaded, total) => {
-        if (pct < 100) {
-          const label = `กำลังอัปโหลดไฟล์เสียง ${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})...`;
-          showIsland(label, 'loading');
-          $('audio-status-line').textContent = label;
-          showUploadProgressOnBgCard(`ถอดเสียง: ${state.selectedAudioFile.name}`, pct, loaded, total);
-        } else {
-          showIsland('อัปโหลดครบแล้ว กำลังประมวลผลเบื้องหลังด้วย Whisper...', 'loading');
-          $('audio-status-line').textContent = 'อัปโหลดครบ 100% — ระบบกำลังถอดเสียงเบื้องหลัง สามารถใช้งานหน้าอื่นรอได้';
-        }
-      });
+      let res;
+      if (state.reusedAudioUpload && !state.selectedAudioFile) {
+        res = await api('/api/jobs/transcribe', {
+          method: 'POST',
+          body: { upload_id: state.reusedAudioUpload.id, language: lang },
+        });
+      } else {
+        const fd = new FormData();
+        fd.append('file', state.selectedAudioFile);
+        if (lang) fd.append('language', lang);
+        res = await uploadWithProgress('/api/jobs/transcribe', fd, (pct, loaded, total) => {
+          if (pct < 100) {
+            const label = `กำลังอัปโหลดไฟล์เสียง ${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})...`;
+            showIsland(label, 'loading');
+            $('audio-status-line').textContent = label;
+            showUploadProgressOnBgCard(`ถอดเสียง: ${state.selectedAudioFile.name}`, pct, loaded, total);
+          } else {
+            showIsland('อัปโหลดครบแล้ว กำลังประมวลผลเบื้องหลังด้วย Whisper...', 'loading');
+            $('audio-status-line').textContent = 'อัปโหลดครบ 100% — ระบบกำลังถอดเสียงเบื้องหลัง สามารถใช้งานหน้าอื่นรอได้';
+          }
+        });
+      }
       if (res?.job?.id) {
         startTrackingBgJob(res.job);
       }
@@ -796,21 +856,35 @@
     let loadingLabel = 'กำลังสรุปเนื้อหาด้วย AI...';
 
     if (source === 'file') {
-      if (!state.selectedFile) {
-        showIsland('กรุณาเลือกไฟล์ PDF, DOCX, TXT หรือ MD ก่อน', 'error');
+      if (!state.selectedFile && !state.reusedFileUpload) {
+        showIsland('กรุณาเลือกไฟล์ PDF, DOCX, TXT หรือ MD หรือเลือกไฟล์ที่เคยอัปโหลดไว้ก่อน', 'error');
         return;
       }
-      const fd = new FormData();
-      fd.append('source_type', 'file');
-      fd.append('mode', mode);
-      fd.append('detail_level', detailLevel);
-      fd.append('tone', tone);
-      fd.append('file', state.selectedFile);
-      if (templateId) fd.append('template_id', templateId);
-      if (title) fd.append('title', title);
-      if (folderId) fd.append('folder_id', folderId);
-      if (customPrompt) fd.append('custom_prompt', customPrompt);
-      requestOpts.body = fd;
+      if (state.reusedFileUpload && !state.selectedFile) {
+        requestOpts.body = {
+          source_type: 'file',
+          upload_id: state.reusedFileUpload.id,
+          mode,
+          detail_level: detailLevel,
+          tone,
+          template_id: templateId ? Number(templateId) : undefined,
+          title: title || undefined,
+          folder_id: folderId ? Number(folderId) : undefined,
+          custom_prompt: customPrompt || undefined,
+        };
+      } else {
+        const fd = new FormData();
+        fd.append('source_type', 'file');
+        fd.append('mode', mode);
+        fd.append('detail_level', detailLevel);
+        fd.append('tone', tone);
+        fd.append('file', state.selectedFile);
+        if (templateId) fd.append('template_id', templateId);
+        if (title) fd.append('title', title);
+        if (folderId) fd.append('folder_id', folderId);
+        if (customPrompt) fd.append('custom_prompt', customPrompt);
+        requestOpts.body = fd;
+      }
     } else if (source === 'text') {
       const text = ($('sum-text-input').value || '').trim();
       if (!text) {
@@ -852,7 +926,22 @@
         state.recognition.stop();
       }
       const transcript = ($('sum-audio-transcript').value || '').trim();
-      if (state.selectedAudioFile && !transcript) {
+      if (state.reusedAudioUpload && !state.selectedAudioFile && !transcript) {
+        loadingLabel = 'กำลังส่งไฟล์เสียงเดิมไปถอดเสียงและสรุปด้วย AI...';
+        const lang = $('audio-transcribe-lang').value || 'auto';
+        requestOpts.body = {
+          source_type: 'audio',
+          upload_id: state.reusedAudioUpload.id,
+          language: lang,
+          mode,
+          detail_level: detailLevel,
+          tone,
+          template_id: templateId ? Number(templateId) : undefined,
+          title: title || undefined,
+          folder_id: folderId ? Number(folderId) : undefined,
+          custom_prompt: customPrompt || undefined,
+        };
+      } else if (state.selectedAudioFile && !transcript) {
         loadingLabel = 'กำลังถอดเสียงไฟล์และสรุปด้วย AI...';
         const fd = new FormData();
         fd.append('source_type', 'audio');
@@ -2648,7 +2737,34 @@
       updateSelectedUploadsUI();
     });
 
+    $('reuse-file-select')?.addEventListener('change', (e) => {
+      const uid = Number(e.target.value);
+      if (!uid) {
+        clearSelectedFile();
+        return;
+      }
+      const found = state.uploads.find((u) => u.id === uid);
+      if (found) selectReusedUpload(found, false);
+    });
+
+    $('reuse-audio-select')?.addEventListener('change', (e) => {
+      const uid = Number(e.target.value);
+      if (!uid) {
+        clearSelectedAudioFile();
+        return;
+      }
+      const found = state.uploads.find((u) => u.id === uid);
+      if (found) selectReusedUpload(found, false);
+    });
+
     $('uploads-list')?.addEventListener('click', (e) => {
+      const reuseBtn = e.target.closest('[data-reuse-upload]');
+      if (reuseBtn) {
+        const uid = Number(reuseBtn.dataset.reuseUpload);
+        const found = state.uploads.find((u) => u.id === uid);
+        if (found) selectReusedUpload(found, true);
+        return;
+      }
       const delBtn = e.target.closest('[data-del-upload]');
       if (delBtn) {
         deleteUpload(Number(delBtn.dataset.delUpload), delBtn.dataset.uploadName || '');
@@ -2721,6 +2837,7 @@
         summaryEl.textContent = `${data?.total_count || 0} ไฟล์ · ใช้พื้นที่ ${usedStr}${freeStr}`;
       }
       renderUploads();
+      renderReuseUploadDropdowns();
     } catch (err) {
       if (!silent) showIsland(`โหลดรายการไฟล์ไม่สำเร็จ: ${err.message}`, 'error');
     }
@@ -2747,6 +2864,9 @@
         const ext = (f.original_name?.split('.').pop() || 'FILE').toUpperCase().slice(0, 6);
         const checked = state.selectedUploadIds.has(f.id) ? 'checked' : '';
         const typeLabel = typeLabels[f.file_type] || f.file_type || 'ไฟล์';
+        const reuseBtn = f.exists_on_disk
+          ? `<button type="button" class="btn-primary xs" data-reuse-upload="${f.id}">วิเคราะห์ด้วย AI</button>`
+          : '';
         const docBtn = f.document_id
           ? `<button type="button" class="btn-ghost xs" data-open-upload-doc="${f.document_id}">เปิดเอกสาร</button>`
           : '';
@@ -2770,6 +2890,7 @@
               </div>
             </div>
             <div class="upload-item-actions">
+              ${reuseBtn}
               ${docBtn}
               ${dlBtn}
               <button type="button" class="btn-outline xs danger-text" data-del-upload="${f.id}" data-upload-name="${escapeHtml(f.original_name)}">ลบไฟล์</button>
@@ -2778,6 +2899,32 @@
         `;
       })
       .join('');
+  }
+
+  function renderReuseUploadDropdowns() {
+    const onDisk = (state.uploads || []).filter((f) => f.exists_on_disk);
+    const docSel = $('reuse-file-select');
+    if (docSel) {
+      const cur = docSel.value;
+      const docFiles = onDisk.filter((f) => f.file_type !== 'audio');
+      docSel.innerHTML =
+        '<option value="">— ไม่เลือก (อัปโหลดไฟล์ใหม่ด้านบน) —</option>' +
+        docFiles
+          .map((f) => `<option value="${f.id}">${escapeHtml(f.original_name)} (${formatBytes(f.size_bytes || 0)})</option>`)
+          .join('');
+      if (cur && docFiles.some((f) => String(f.id) === cur)) docSel.value = cur;
+    }
+    const audSel = $('reuse-audio-select');
+    if (audSel) {
+      const cur = audSel.value;
+      const audFiles = onDisk.filter((f) => f.file_type === 'audio');
+      audSel.innerHTML =
+        '<option value="">— ไม่เลือก (อัปโหลดไฟล์เสียงใหม่ด้านบน) —</option>' +
+        audFiles
+          .map((f) => `<option value="${f.id}">${escapeHtml(f.original_name)} (${formatBytes(f.size_bytes || 0)})</option>`)
+          .join('');
+      if (cur && audFiles.some((f) => String(f.id) === cur)) audSel.value = cur;
+    }
   }
 
   async function deleteUpload(uploadId, fileName) {

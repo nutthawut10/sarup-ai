@@ -763,6 +763,20 @@ async def api_summarize(
                 template_id = int(body["template_id"])
             except (TypeError, ValueError):
                 template_id = None
+        if body.get("upload_id") not in (None, "", 0, "0"):
+            try:
+                reused = _resolve_reused_upload(int(body["upload_id"]), user)
+                uploaded_file_record_id = reused["id"]
+                uploaded_filename = reused["original_name"]
+                uploaded_path = reused["path"]
+                if reused["file_type"] == "audio":
+                    source_type = "audio"
+                elif source_type not in ("file", "audio"):
+                    source_type = "file"
+            except HTTPException:
+                raise
+            except (TypeError, ValueError):
+                pass
 
     if source_type not in ("text", "file", "url", "audio"):
         raise HTTPException(status_code=400, detail="source_type ต้องเป็น text, file, url หรือ audio")
@@ -2854,30 +2868,73 @@ async def api_test_ai_llm(user: dict[str, Any] = Depends(get_current_user)):
         raise HTTPException(status_code=502, detail=f"ทดสอบ AI LLM ไม่สำเร็จ: {exc}")
 
 
+def _resolve_reused_upload(upload_id: int, user: dict[str, Any]) -> dict[str, Any]:
+    with get_db() as db:
+        row = db.fetchone("SELECT * FROM uploaded_files WHERE id = ?", (upload_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบไฟล์ที่เคยอัปโหลดไว้")
+    if row["user_id"] != user["id"] and user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์ใช้ไฟล์นี้")
+    target = _safe_upload_path(row["stored_name"])
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="ไฟล์ต้นฉบับถูกลบออกจากเซิร์ฟเวอร์แล้ว")
+    return {
+        "id": row["id"],
+        "original_name": row.get("original_name") or target.name,
+        "file_type": row.get("file_type") or "document",
+        "path": str(target),
+    }
+
+
 @app.post("/api/jobs/transcribe")
 async def api_start_transcribe_job(
     request: Request,
     user: dict[str, Any] = Depends(get_current_user),
 ):
-    form = await request.form()
-    upload = form.get("file")
-    language = str(form.get("language") or "auto").strip().lower()
-    if upload is None or not hasattr(upload, "read"):
-        raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์เสียง (file)")
+    content_type = (request.headers.get("content-type") or "").lower()
+    language = "auto"
+    saved_path = ""
+    filename = "recording.mp3"
 
-    filename = getattr(upload, "filename", "") or "recording.mp3"
-    saved = await _persist_upload_stream(upload, user["id"], file_type="audio", max_bytes=MAX_UPLOAD_BYTES)
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        language = str(form.get("language") or "auto").strip().lower()
+        raw_uid = str(form.get("upload_id") or "").strip()
+        upload = form.get("file")
+        if raw_uid.isdigit():
+            reused = _resolve_reused_upload(int(raw_uid), user)
+            saved_path = reused["path"]
+            filename = reused["original_name"]
+        elif upload is not None and hasattr(upload, "read"):
+            filename = getattr(upload, "filename", "") or "recording.mp3"
+            saved = await _persist_upload_stream(upload, user["id"], file_type="audio", max_bytes=MAX_UPLOAD_BYTES)
+            saved_path = saved["path"]
+        else:
+            raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์เสียงหรือเลือกไฟล์ที่เคยอัปโหลดไว้")
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบคำขอไม่ถูกต้อง")
+        language = str(body.get("language") or "auto").strip().lower()
+        raw_uid = body.get("upload_id")
+        if not raw_uid or not str(raw_uid).isdigit():
+            raise HTTPException(status_code=400, detail="กรุณาระบุ upload_id ของไฟล์เสียง")
+        reused = _resolve_reused_upload(int(raw_uid), user)
+        saved_path = reused["path"]
+        filename = reused["original_name"]
+
     job = _create_bg_job(
         user["id"],
         "transcribe",
         f"ถอดเสียง: {filename}",
         [
-            "รับและบันทึกไฟล์เสียงบนเซิร์ฟเวอร์",
-            "แปลงไฟล์และถอดเสียงด้วย Whisper",
+            "เตรียมไฟล์เสียงบนเซิร์ฟเวอร์",
+            "แปลงไฟล์และถอดเสียงด้วย Whisper (Colab GPU)",
             "พร้อมตรวจสอบข้อความ",
         ],
     )
-    _spawn_bg_task(job["id"], _run_bg_transcribe_job(job["id"], user["id"], saved["path"], filename, language))
+    _spawn_bg_task(job["id"], _run_bg_transcribe_job(job["id"], user["id"], saved_path, filename, language))
     return {"ok": True, "job": job}
 
 
@@ -2923,6 +2980,7 @@ async def api_start_summarize_job(
         raw_tid = str(form.get("template_id") or "").strip()
         if raw_tid.isdigit():
             template_id = int(raw_tid)
+        raw_uid = str(form.get("upload_id") or "").strip()
         upload = form.get("file")
         if upload is not None and hasattr(upload, "read"):
             uploaded_filename = getattr(upload, "filename", "") or ""
@@ -2930,6 +2988,15 @@ async def api_start_summarize_job(
             saved_rec = await _persist_upload_stream(upload, user["id"], file_type=ftype, max_bytes=MAX_UPLOAD_BYTES)
             uploaded_file_record_id = saved_rec["id"]
             uploaded_path = saved_rec["path"]
+        elif raw_uid.isdigit():
+            reused = _resolve_reused_upload(int(raw_uid), user)
+            uploaded_file_record_id = reused["id"]
+            uploaded_filename = reused["original_name"]
+            uploaded_path = reused["path"]
+            if reused["file_type"] == "audio":
+                source_type = "audio"
+            elif source_type not in ("file", "audio"):
+                source_type = "file"
     else:
         try:
             body = await request.json()
@@ -2956,6 +3023,20 @@ async def api_start_summarize_job(
                 template_id = int(body["template_id"])
             except (TypeError, ValueError):
                 template_id = None
+        if body.get("upload_id") not in (None, "", 0, "0"):
+            try:
+                reused = _resolve_reused_upload(int(body["upload_id"]), user)
+                uploaded_file_record_id = reused["id"]
+                uploaded_filename = reused["original_name"]
+                uploaded_path = reused["path"]
+                if reused["file_type"] == "audio":
+                    source_type = "audio"
+                elif source_type not in ("file", "audio"):
+                    source_type = "file"
+            except HTTPException:
+                raise
+            except (TypeError, ValueError):
+                pass
 
     if source_type not in ("text", "file", "url", "audio"):
         raise HTTPException(status_code=400, detail="source_type ไม่ถูกต้อง")
