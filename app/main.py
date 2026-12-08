@@ -2672,11 +2672,9 @@ async def _run_bg_summarize_job(
         )
 
         ai_res = await smart_summarize_text(
-            extracted_text=extracted_text,
+            extracted_text[:45_000],
             system_prompt=system_prompt,
             model=model_override,
-            detail_level=detail_level,
-            use_poonphol=use_poonphol,
         )
 
         # Step 4: Format A4 corporate HTML
