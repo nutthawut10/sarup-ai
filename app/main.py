@@ -3,6 +3,7 @@ import html as html_lib
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -36,7 +37,7 @@ from app.ai_client import (
     verify_summary_quality,
 )
 from app.audio_engine import transcribe_audio_file_async, transcribe_audio_path_async
-from app.config import APP_VERSION, COOKIE_NAME
+from app.config import APP_VERSION, COOKIE_NAME, DATA_DIR
 from app.database import (
     PRIMARY_CORPORATE_MEMO_NAME,
     SECONDARY_CORPORATE_REPORT_NAME,
@@ -334,6 +335,88 @@ async def api_health():
 MAX_LOGO_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024  # 150 MB
 UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
+UPLOADS_DIR = DATA_DIR / "uploads"
+
+
+def _ensure_uploads_dir() -> Path:
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    return UPLOADS_DIR
+
+
+async def _persist_upload_stream(
+    upload: Any,
+    user_id: int,
+    file_type: str = "document",
+    max_bytes: int = MAX_UPLOAD_BYTES,
+) -> dict[str, Any]:
+    """Stream an UploadFile directly into data/uploads/ in 1 MB chunks and register in uploaded_files."""
+    orig_name = (getattr(upload, "filename", "") or "upload.bin").strip()
+    orig_name = Path(orig_name).name or "upload.bin"
+    ext = re.sub(r"[^a-zA-Z0-9.]", "", Path(orig_name).suffix.lower())[:12] or ".bin"
+    mime_type = str(getattr(upload, "content_type", "") or "").strip()[:120]
+    stored_name = f"{secrets.token_hex(12)}{ext}"
+    dest_path = _ensure_uploads_dir() / stored_name
+
+    total = 0
+    try:
+        with open(dest_path, "wb") as out_f:
+            while True:
+                chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    max_mb = max_bytes // (1024 * 1024)
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"ขนาดไฟล์เกินกำหนด (สูงสุด {max_mb} MB)",
+                    )
+                out_f.write(chunk)
+    except Exception:
+        if dest_path.exists():
+            try:
+                dest_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    if total <= 0:
+        if dest_path.exists():
+            try:
+                dest_path.unlink()
+            except OSError:
+                pass
+        raise HTTPException(status_code=400, detail="ไฟล์ที่อัปโหลดว่างเปล่า")
+
+    now = now_str()
+    with get_db() as db:
+        rec_id = db.insert(
+            """
+            INSERT INTO uploaded_files (user_id, original_name, stored_name, file_type, mime_type, size_bytes, document_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (user_id, orig_name[:500], stored_name, file_type[:32], mime_type, total, now),
+        )
+    return {
+        "id": rec_id,
+        "original_name": orig_name,
+        "stored_name": stored_name,
+        "path": str(dest_path),
+        "file_type": file_type,
+        "mime_type": mime_type,
+        "size_bytes": total,
+        "created_at": now,
+    }
+
+
+def _link_upload_to_document(upload_id: Optional[int], document_id: int) -> None:
+    if not upload_id:
+        return
+    try:
+        with get_db() as db:
+            db.execute("UPDATE uploaded_files SET document_id = ? WHERE id = ?", (document_id, upload_id))
+    except Exception:
+        pass
 
 
 async def _stream_upload_to_tempfile(
@@ -563,13 +646,11 @@ async def api_audio_transcribe(
         raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์เสียง (file)")
 
     filename = getattr(upload, "filename", "") or "recording.mp3"
-    ext = Path(filename).suffix.lower() or ".mp3"
-    tmp_path = ""
     t0 = time.perf_counter()
 
     try:
-        tmp_path, _ = await _stream_upload_to_tempfile(upload, suffix=ext, max_bytes=MAX_UPLOAD_BYTES)
-        result = await transcribe_audio_path_async(tmp_path, filename, language=language)
+        saved = await _persist_upload_stream(upload, user["id"], file_type="audio", max_bytes=MAX_UPLOAD_BYTES)
+        result = await transcribe_audio_path_async(saved["path"], filename, language=language)
     except HTTPException:
         raise
     except ValueError as ve:
@@ -577,12 +658,6 @@ async def api_audio_transcribe(
     except Exception as exc:
         log_system_event(user["id"], "audio.transcribe.failed", 500, details=str(exc))
         raise HTTPException(status_code=500, detail=f"ไม่สามารถถอดเสียงได้: {exc}")
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     log_system_event(
@@ -620,6 +695,7 @@ async def api_summarize(
     uploaded_filename = ""
     uploaded_bytes: Optional[bytes] = None
     uploaded_temp_path = ""
+    uploaded_file_record_id: Optional[int] = None
 
     if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
         form = await request.form()
@@ -645,11 +721,13 @@ async def api_summarize(
         upload = form.get("file")
         if upload is not None and hasattr(upload, "read"):
             uploaded_filename = getattr(upload, "filename", "") or ""
+            ftype = "audio" if source_type == "audio" else "document"
+            saved_rec = await _persist_upload_stream(upload, user["id"], file_type=ftype, max_bytes=MAX_UPLOAD_BYTES)
+            uploaded_file_record_id = saved_rec["id"]
             if source_type == "audio":
-                ext = Path(uploaded_filename or "audio.mp3").suffix.lower() or ".mp3"
-                uploaded_temp_path, _ = await _stream_upload_to_tempfile(upload, suffix=ext, max_bytes=MAX_UPLOAD_BYTES)
+                uploaded_temp_path = saved_rec["path"]
             else:
-                uploaded_bytes = await _read_upload_limited(upload, max_bytes=MAX_UPLOAD_BYTES)
+                uploaded_bytes = Path(saved_rec["path"]).read_bytes()
     else:
         try:
             body = await request.json()
@@ -750,12 +828,6 @@ async def api_summarize(
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"ไม่สามารถดึงเนื้อหาต้นฉบับได้: {exc}")
-    finally:
-        if uploaded_temp_path and os.path.exists(uploaded_temp_path):
-            try:
-                os.remove(uploaded_temp_path)
-            except OSError:
-                pass
 
     # Load optional template for template-guided generation
     tpl_html: Optional[str] = None
@@ -863,6 +935,11 @@ async def api_summarize(
                 now,
             ),
         )
+        if uploaded_file_record_id:
+            db.execute(
+                "UPDATE uploaded_files SET document_id = ? WHERE id = ?",
+                (doc_id, uploaded_file_record_id),
+            )
         db.insert(
             """
             INSERT INTO document_versions (document_id, version_number, title, content_html, created_at)
@@ -1866,9 +1943,8 @@ async def api_create_template_from_file(
         raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์เอกสารตัวอย่าง (.docx, .pdf, .txt, .md)")
 
     filename = getattr(upload, "filename", "") or "template.docx"
-    data = await upload.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="ไฟล์เอกสารว่างเปล่า")
+    saved_tpl_file = await _persist_upload_stream(upload, user["id"], file_type="template", max_bytes=MAX_UPLOAD_BYTES)
+    data = Path(saved_tpl_file["path"]).read_bytes()
 
     try:
         content_html = extract_template_html_from_upload(filename, data)
@@ -2095,6 +2171,202 @@ def api_admin_patch_settings(
             "prompt_custom": cfg["prompt_custom"],
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Uploaded Files Storage Manager (List / Download / Delete / Bulk Delete)
+# ---------------------------------------------------------------------------
+def _safe_upload_path(stored_name: str) -> Path:
+    base = _ensure_uploads_dir().resolve()
+    target = (base / Path(stored_name).name).resolve()
+    target.relative_to(base)
+    return target
+
+
+@app.get("/api/uploads")
+def api_list_uploads(
+    file_type: str = Query("", max_length=32),
+    scope: str = Query("auto", max_length=16),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    is_admin = user.get("role") == "admin"
+    show_all = is_admin and scope != "mine"
+    ft = (file_type or "").strip().lower()
+
+    where_clauses: list[str] = []
+    params: list[Any] = []
+    if not show_all:
+        where_clauses.append("uf.user_id = ?")
+        params.append(user["id"])
+    if ft in ("audio", "document", "template"):
+        where_clauses.append("uf.file_type = ?")
+        params.append(ft)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    with get_db() as db:
+        rows = db.fetchall(
+            f"""
+            SELECT uf.*, u.username AS owner_username, d.title AS document_title
+            FROM uploaded_files uf
+            LEFT JOIN users u ON u.id = uf.user_id
+            LEFT JOIN documents d ON d.id = uf.document_id
+            {where_sql}
+            ORDER BY uf.id DESC
+            LIMIT 300
+            """,
+            tuple(params),
+        )
+
+    files_out: list[dict[str, Any]] = []
+    total_bytes = 0
+    for r in rows:
+        item = dict(r)
+        try:
+            p = _safe_upload_path(item.get("stored_name") or "")
+            exists = p.is_file()
+            actual_size = p.stat().st_size if exists else int(item.get("size_bytes") or 0)
+        except Exception:
+            exists = False
+            actual_size = int(item.get("size_bytes") or 0)
+        item["exists_on_disk"] = exists
+        item["size_bytes"] = actual_size
+        if exists:
+            total_bytes += actual_size
+        files_out.append(item)
+
+    disk_free = 0
+    disk_total = 0
+    try:
+        usage = shutil.disk_usage(str(_ensure_uploads_dir()))
+        disk_free = int(usage.free)
+        disk_total = int(usage.total)
+    except OSError:
+        pass
+
+    return {
+        "ok": True,
+        "files": files_out,
+        "total_count": len(files_out),
+        "total_bytes": total_bytes,
+        "disk_free_bytes": disk_free,
+        "disk_total_bytes": disk_total,
+    }
+
+
+@app.get("/api/uploads/{upload_id}/download")
+def api_download_upload(
+    upload_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        row = db.fetchone("SELECT * FROM uploaded_files WHERE id = ?", (upload_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบไฟล์ที่ต้องการ")
+    if row["user_id"] != user["id"] and user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์เข้าถึงไฟล์นี้")
+
+    target = _safe_upload_path(row["stored_name"])
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="ไฟล์ถูกลบออกจากดิสก์แล้ว")
+
+    orig_name = row.get("original_name") or target.name
+    return FileResponse(
+        str(target),
+        media_type=row.get("mime_type") or "application/octet-stream",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(orig_name)}",
+        },
+    )
+
+
+@app.delete("/api/uploads/{upload_id}")
+def api_delete_upload(
+    upload_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as db:
+        row = db.fetchone("SELECT * FROM uploaded_files WHERE id = ?", (upload_id,))
+        if not row:
+            raise HTTPException(status_code=404, detail="ไม่พบไฟล์ที่ต้องการลบ")
+        if row["user_id"] != user["id"] and user.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์ลบไฟล์นี้")
+
+        freed = 0
+        try:
+            target = _safe_upload_path(row["stored_name"])
+            if target.is_file():
+                freed = target.stat().st_size
+                target.unlink()
+        except Exception:
+            pass
+
+        db.execute("DELETE FROM uploaded_files WHERE id = ?", (upload_id,))
+
+    log_system_event(
+        user["id"],
+        "uploads.delete",
+        200,
+        details=f"id={upload_id} file={row.get('original_name')} freed={freed}",
+    )
+    return {"ok": True, "deleted_id": upload_id, "freed_bytes": freed}
+
+
+@app.post("/api/uploads/bulk-delete")
+def api_bulk_delete_uploads(
+    payload: dict[str, Any] = Body(default={}),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    is_admin = user.get("role") == "admin"
+    delete_all = bool(payload.get("all"))
+    raw_ids = payload.get("ids") or []
+    ids: list[int] = []
+    if isinstance(raw_ids, list):
+        for x in raw_ids:
+            try:
+                ids.append(int(x))
+            except (TypeError, ValueError):
+                pass
+
+    if not delete_all and not ids:
+        raise HTTPException(status_code=400, detail="กรุณาเลือกไฟล์ที่ต้องการลบ")
+
+    deleted_count = 0
+    freed_bytes = 0
+    with get_db() as db:
+        if delete_all:
+            if is_admin:
+                rows = db.fetchall("SELECT * FROM uploaded_files")
+            else:
+                rows = db.fetchall("SELECT * FROM uploaded_files WHERE user_id = ?", (user["id"],))
+        else:
+            placeholders = ",".join(["?"] * len(ids))
+            if is_admin:
+                rows = db.fetchall(f"SELECT * FROM uploaded_files WHERE id IN ({placeholders})", tuple(ids))
+            else:
+                rows = db.fetchall(
+                    f"SELECT * FROM uploaded_files WHERE user_id = ? AND id IN ({placeholders})",
+                    tuple([user["id"], *ids]),
+                )
+
+        for r in rows:
+            try:
+                target = _safe_upload_path(r["stored_name"])
+                if target.is_file():
+                    freed_bytes += target.stat().st_size
+                    target.unlink()
+            except Exception:
+                pass
+            db.execute("DELETE FROM uploaded_files WHERE id = ?", (r["id"],))
+            deleted_count += 1
+
+    log_system_event(
+        user["id"],
+        "uploads.bulk_delete",
+        200,
+        details=f"deleted={deleted_count} freed={freed_bytes} all={delete_all}",
+    )
+    return {"ok": True, "deleted_count": deleted_count, "freed_bytes": freed_bytes}
 
 
 # ---------------------------------------------------------------------------

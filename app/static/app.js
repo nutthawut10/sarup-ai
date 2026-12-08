@@ -20,6 +20,10 @@
     folders: [],
     documents: [],
     templates: [],
+    uploads: [],
+    uploadsFilterType: '',
+    selectedUploadIds: new Set(),
+    docsSubtab: 'docs',
 
     activeFolderId: '',
     docsSearch: '',
@@ -493,7 +497,7 @@
     if (page !== 'editor' && state.focusMode) {
       setFocusMode(false);
     }
-    if (page === 'docs') loadDocuments();
+    if (page === 'docs') { loadDocuments(); loadUploads(true); }
     if (page === 'templates') loadTemplates();
     if (page === 'admin') {
       loadHealth();
@@ -2582,6 +2586,55 @@
       }
     });
 
+    // Docs subtabs (เอกสาร A4 vs ไฟล์ที่อัปโหลด)
+    document.querySelectorAll('.docs-subtabs .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => switchDocsSubtab(btn.dataset.docsTab));
+    });
+
+    $('btn-refresh-uploads')?.addEventListener('click', () => loadUploads(false));
+    $('btn-delete-selected-uploads')?.addEventListener('click', () => bulkDeleteUploads(false));
+    $('btn-clear-all-uploads')?.addEventListener('click', () => bulkDeleteUploads(true));
+
+    $('uploads-type-pills')?.addEventListener('click', (e) => {
+      const pill = e.target.closest('[data-upload-type]');
+      if (!pill) return;
+      state.uploadsFilterType = pill.dataset.uploadType || '';
+      document.querySelectorAll('#uploads-type-pills .folder-pill').forEach((p) => {
+        p.classList.toggle('active', p === pill);
+      });
+      loadUploads(false);
+    });
+
+    $('chk-select-all-uploads')?.addEventListener('change', (e) => {
+      const checked = e.target.checked;
+      state.selectedUploadIds.clear();
+      if (checked) {
+        state.uploads.forEach((f) => state.selectedUploadIds.add(f.id));
+      }
+      renderUploads();
+    });
+
+    $('uploads-list')?.addEventListener('change', (e) => {
+      const chk = e.target.closest('[data-upload-chk]');
+      if (!chk) return;
+      const id = Number(chk.dataset.uploadChk);
+      if (chk.checked) state.selectedUploadIds.add(id);
+      else state.selectedUploadIds.delete(id);
+      updateSelectedUploadsUI();
+    });
+
+    $('uploads-list')?.addEventListener('click', (e) => {
+      const delBtn = e.target.closest('[data-del-upload]');
+      if (delBtn) {
+        deleteUpload(Number(delBtn.dataset.delUpload), delBtn.dataset.uploadName || '');
+        return;
+      }
+      const openDocBtn = e.target.closest('[data-open-upload-doc]');
+      if (openDocBtn) {
+        openDocumentById(Number(openDocBtn.dataset.openUploadDoc));
+      }
+    });
+
     // Keyboard shortcuts
     document.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -2596,6 +2649,147 @@
         document.querySelectorAll('.modal-overlay').forEach((m) => m.classList.add('hidden'));
       }
     });
+  }
+
+  /* ==================== UPLOADED FILES STORAGE MANAGER ==================== */
+  function switchDocsSubtab(tab) {
+    state.docsSubtab = tab === 'uploads' ? 'uploads' : 'docs';
+    document.querySelectorAll('.docs-subtabs .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.docsTab === state.docsSubtab);
+    });
+    $('docs-panel-main')?.classList.toggle('hidden', state.docsSubtab !== 'docs');
+    $('docs-panel-uploads')?.classList.toggle('hidden', state.docsSubtab !== 'uploads');
+    if (state.docsSubtab === 'uploads') {
+      loadUploads(false);
+    }
+  }
+
+  function updateSelectedUploadsUI() {
+    const count = state.selectedUploadIds.size;
+    const btn = $('btn-delete-selected-uploads');
+    const span = $('uploads-selected-count');
+    if (span) span.textContent = String(count);
+    if (btn) btn.classList.toggle('hidden', count === 0);
+    const allChk = $('chk-select-all-uploads');
+    if (allChk) {
+      allChk.checked = state.uploads.length > 0 && count === state.uploads.length;
+    }
+  }
+
+  async function loadUploads(silent = false) {
+    try {
+      const q = state.uploadsFilterType ? `?file_type=${encodeURIComponent(state.uploadsFilterType)}` : '';
+      const data = await api(`/api/uploads${q}`);
+      state.uploads = data?.files || [];
+      const existingIds = new Set(state.uploads.map((f) => f.id));
+      state.selectedUploadIds.forEach((id) => {
+        if (!existingIds.has(id)) state.selectedUploadIds.delete(id);
+      });
+
+      const countBadge = $('docs-uploads-count');
+      if (countBadge) countBadge.textContent = String(data?.total_count ?? state.uploads.length);
+
+      const summaryEl = $('uploads-storage-summary');
+      if (summaryEl) {
+        const usedStr = formatBytes(data?.total_bytes || 0);
+        const freeStr = data?.disk_free_bytes ? ` · พื้นที่ว่างเซิร์ฟเวอร์ ${formatBytes(data.disk_free_bytes)}` : '';
+        summaryEl.textContent = `${data?.total_count || 0} ไฟล์ · ใช้พื้นที่ ${usedStr}${freeStr}`;
+      }
+      renderUploads();
+    } catch (err) {
+      if (!silent) showIsland(`โหลดรายการไฟล์ไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  function renderUploads() {
+    const container = $('uploads-list');
+    if (!container) return;
+    updateSelectedUploadsUI();
+
+    if (!state.uploads.length) {
+      container.innerHTML = `
+        <div class="empty-state surface-card">
+          <div class="empty-title">ยังไม่มีไฟล์อัปโหลดที่จัดเก็บไว้</div>
+          <p class="card-desc">ไฟล์เสียง เอกสาร หรือเทมเพลตที่คุณอัปโหลด (สูงสุด 150 MB) จะแสดงที่นี่เพื่อให้ดาวน์โหลดหรือลบคืนพื้นที่ได้ทุกเมื่อ</p>
+        </div>
+      `;
+      return;
+    }
+
+    const typeLabels = { audio: 'ไฟล์เสียง', document: 'เอกสาร', template: 'เทมเพลต' };
+    container.innerHTML = state.uploads
+      .map((f) => {
+        const ext = (f.original_name?.split('.').pop() || 'FILE').toUpperCase().slice(0, 6);
+        const checked = state.selectedUploadIds.has(f.id) ? 'checked' : '';
+        const typeLabel = typeLabels[f.file_type] || f.file_type || 'ไฟล์';
+        const docBtn = f.document_id
+          ? `<button type="button" class="btn-ghost xs" data-open-upload-doc="${f.document_id}">เปิดเอกสาร</button>`
+          : '';
+        const dlBtn = f.exists_on_disk
+          ? `<a class="btn-outline xs" href="/api/uploads/${f.id}/download" download>ดาวน์โหลด</a>`
+          : `<span class="meta-hint">ไม่มีไฟล์บนดิสก์</span>`;
+        return `
+          <div class="surface-card upload-item-card">
+            <div class="upload-item-left">
+              <input type="checkbox" data-upload-chk="${f.id}" ${checked} aria-label="เลือกไฟล์" />
+              <span class="file-badge mono-text">${escapeHtml(ext)}</span>
+              <div class="upload-item-meta">
+                <div class="upload-item-name" title="${escapeHtml(f.original_name)}">${escapeHtml(f.original_name)}</div>
+                <div class="upload-item-sub">
+                  <span>${escapeHtml(typeLabel)}</span>
+                  <span>·</span>
+                  <span class="mono-text">${formatBytes(f.size_bytes || 0)}</span>
+                  <span>·</span>
+                  <span>${escapeHtml(f.created_at || '')}</span>
+                </div>
+              </div>
+            </div>
+            <div class="upload-item-actions">
+              ${docBtn}
+              ${dlBtn}
+              <button type="button" class="btn-outline xs danger-text" data-del-upload="${f.id}" data-upload-name="${escapeHtml(f.original_name)}">ลบไฟล์</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  async function deleteUpload(uploadId, fileName) {
+    if (!window.confirm(`ต้องการลบไฟล์ "${fileName || '#' + uploadId}" ออกจากเซิร์ฟเวอร์ถาวรใช่หรือไม่?`)) return;
+    try {
+      const res = await api(`/api/uploads/${uploadId}`, { method: 'DELETE' });
+      state.selectedUploadIds.delete(uploadId);
+      const freed = formatBytes(res?.freed_bytes || 0);
+      showIsland(`ลบไฟล์เรียบร้อยแล้ว (คืนพื้นที่ ${freed})`, 'success', 3200);
+      loadUploads(true);
+    } catch (err) {
+      showIsland(`ลบไฟล์ไม่สำเร็จ: ${err.message}`, 'error');
+    }
+  }
+
+  async function bulkDeleteUploads(deleteAll) {
+    const ids = Array.from(state.selectedUploadIds);
+    const msg = deleteAll
+      ? 'ต้องการล้างไฟล์ที่อัปโหลดทั้งหมดออกจากเซิร์ฟเวอร์ถาวรใช่หรือไม่? (เอกสาร A4 ที่สรุปไว้แล้วจะยังอยู่ครบ)'
+      : `ต้องการลบไฟล์ที่เลือกจำนวน ${ids.length} ไฟล์ออกจากเซิร์ฟเวอร์ถาวรใช่หรือไม่?`;
+    if (!deleteAll && !ids.length) return;
+    if (!window.confirm(msg)) return;
+
+    showIsland('กำลังลบไฟล์ออกจากเซิร์ฟเวอร์...', 'loading');
+    try {
+      const res = await api('/api/uploads/bulk-delete', {
+        method: 'POST',
+        body: deleteAll ? { all: true } : { ids },
+      });
+      state.selectedUploadIds.clear();
+      const cnt = res?.deleted_count || 0;
+      const freed = formatBytes(res?.freed_bytes || 0);
+      showIsland(`ลบแล้ว ${cnt} ไฟล์ (คืนพื้นที่ ${freed})`, 'success', 3500);
+      loadUploads(true);
+    } catch (err) {
+      showIsland(`ลบไฟล์ไม่สำเร็จ: ${err.message}`, 'error');
+    }
   }
 
   function init() {

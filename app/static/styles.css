@@ -2235,3 +2235,127 @@ table.corp-table td {
     color: #111827 !important;
   }
 }
+
+/* ==================== UPLOADED FILES STORAGE MANAGER ==================== */
+.docs-subtabs {
+  max-width: 420px;
+  margin-bottom: 14px;
+}
+
+.tab-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.uploads-storage-card {
+  margin-bottom: 14px;
+}
+
+.uploads-storage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.uploads-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.uploads-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.uploads-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.uploads-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.upload-item-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+}
+
+.upload-item-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  flex: 1;
+}
+
+.upload-item-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.upload-item-name {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-item-sub {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.upload-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 520px) {
+  .docs-subtabs { max-width: 100%; }
+  .docs-subtabs .seg-btn { font-size: 0.78rem; padding: 7px 6px; }
+  .uploads-storage-head { flex-direction: column; align-items: stretch; }
+  .uploads-head-actions { width: 100%; }
+  .uploads-head-actions button { flex: 1 1 auto; justify-content: center; white-space: nowrap; }
+  .upload-item-card { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px; }
+  .upload-item-actions { width: 100%; justify-content: flex-end; }
+}

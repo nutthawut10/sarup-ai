@@ -732,6 +732,21 @@ def _mysql_ddl() -> list[str]:
             updated_at DATETIME NOT NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """,
+        """
+        CREATE TABLE IF NOT EXISTS uploaded_files (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            user_id INT NOT NULL,
+            original_name VARCHAR(500) NOT NULL,
+            stored_name VARCHAR(255) NOT NULL,
+            file_type VARCHAR(32) NOT NULL DEFAULT 'document',
+            mime_type VARCHAR(128) DEFAULT '',
+            size_bytes BIGINT NOT NULL DEFAULT 0,
+            document_id INT NULL,
+            created_at VARCHAR(32) NOT NULL,
+            INDEX idx_uploads_user (user_id, created_at),
+            CONSTRAINT fk_uploads_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """,
     ]
 
 
@@ -839,6 +854,20 @@ def _sqlite_ddl() -> list[str]:
             setting_key TEXT PRIMARY KEY,
             setting_value TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS uploaded_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            original_name TEXT NOT NULL,
+            stored_name TEXT NOT NULL,
+            file_type TEXT NOT NULL DEFAULT 'document',
+            mime_type TEXT DEFAULT '',
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            document_id INTEGER NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         )
         """,
     ]

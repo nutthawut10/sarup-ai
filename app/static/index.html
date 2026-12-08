@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <!-- Status Pill (Minimalist Top Notification) -->
@@ -564,26 +564,69 @@
           </div>
         </section>
 
-        <!-- ==================== PAGE 3: MY DOCUMENTS & FOLDERS ==================== -->
+        <!-- ==================== PAGE 3: MY DOCUMENTS, FOLDERS & UPLOADED FILES ==================== -->
         <section id="page-docs" class="page-section hidden">
-          <div class="docs-header-bar surface-card">
-            <div class="search-box-wrap">
-              <svg class="ico sm search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
-              <input type="search" id="docs-search-input" class="field-input search-input" placeholder="ค้นหาชื่อเอกสารหรือเนื้อหาทั้งหมด..." />
+          <div class="segmented-control docs-subtabs" role="tablist">
+            <button type="button" class="seg-btn active" data-docs-tab="docs" role="tab">เอกสาร A4 ของฉัน</button>
+            <button type="button" class="seg-btn" data-docs-tab="uploads" role="tab">ไฟล์ที่อัปโหลด <span class="tab-count-pill" id="docs-uploads-count">0</span></button>
+          </div>
+
+          <div id="docs-panel-main">
+            <div class="docs-header-bar surface-card">
+              <div class="search-box-wrap">
+                <svg class="ico sm search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+                <input type="search" id="docs-search-input" class="field-input search-input" placeholder="ค้นหาชื่อเอกสารหรือเนื้อหาทั้งหมด..." />
+              </div>
+              <div class="docs-header-actions">
+                <button type="button" class="btn-outline sm" id="btn-new-folder">+ โฟลเดอร์</button>
+                <button type="button" class="btn-primary sm" id="btn-docs-new-doc">+ เอกสารใหม่</button>
+              </div>
             </div>
-            <div class="docs-header-actions">
-              <button type="button" class="btn-outline sm" id="btn-new-folder">+ โฟลเดอร์</button>
-              <button type="button" class="btn-primary sm" id="btn-docs-new-doc">+ เอกสารใหม่</button>
+
+            <div id="folder-pills-bar" class="folder-pills-bar">
+              <button type="button" class="folder-pill active" data-folder-id="">ทั้งหมด</button>
+            </div>
+
+            <div id="docs-grid" class="docs-grid">
+              <div class="empty-state surface-card">
+                <div class="empty-title">กำลังโหลดเอกสาร...</div>
+              </div>
             </div>
           </div>
 
-          <div id="folder-pills-bar" class="folder-pills-bar">
-            <button type="button" class="folder-pill active" data-folder-id="">ทั้งหมด</button>
-          </div>
+          <!-- Uploaded Files Storage Manager -->
+          <div id="docs-panel-uploads" class="hidden">
+            <div class="surface-card uploads-storage-card">
+              <div class="uploads-storage-head">
+                <div>
+                  <h4 class="card-title">จัดการไฟล์ที่อัปโหลดบนเซิร์ฟเวอร์</h4>
+                  <p class="card-desc" id="uploads-storage-summary">กำลังคำนวณพื้นที่ใช้งาน...</p>
+                </div>
+                <div class="uploads-head-actions">
+                  <button type="button" class="btn-outline sm" id="btn-refresh-uploads">รีเฟรช</button>
+                  <button type="button" class="btn-outline sm danger-text hidden" id="btn-delete-selected-uploads">ลบที่เลือก (<span id="uploads-selected-count">0</span>)</button>
+                  <button type="button" class="btn-outline sm danger-text" id="btn-clear-all-uploads">ล้างไฟล์ทั้งหมด</button>
+                </div>
+              </div>
 
-          <div id="docs-grid" class="docs-grid">
-            <div class="empty-state surface-card">
-              <div class="empty-title">กำลังโหลดเอกสาร...</div>
+              <div class="uploads-filter-row">
+                <div id="uploads-type-pills" class="folder-pills-bar compact">
+                  <button type="button" class="folder-pill active" data-upload-type="">ทั้งหมด</button>
+                  <button type="button" class="folder-pill" data-upload-type="audio">ไฟล์เสียง</button>
+                  <button type="button" class="folder-pill" data-upload-type="document">เอกสาร</button>
+                  <button type="button" class="folder-pill" data-upload-type="template">เทมเพลต</button>
+                </div>
+                <label class="uploads-select-all">
+                  <input type="checkbox" id="chk-select-all-uploads" />
+                  <span>เลือกทั้งหมด</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="uploads-list" class="uploads-list">
+              <div class="empty-state surface-card">
+                <div class="empty-title">กำลังโหลดรายการไฟล์...</div>
+              </div>
             </div>
           </div>
         </section>
@@ -1113,6 +1156,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>
